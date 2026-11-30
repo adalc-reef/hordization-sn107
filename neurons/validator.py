@@ -3051,9 +3051,24 @@ class Validator:
             bt.logging.info(f"Validator shutting down - Completed {step} rounds")
 
 
+def _start_chsdk_metrics():
+    port = os.getenv("CHSDK_METRICS_PORT")
+    if port is None:
+        return
+    try:
+        from prometheus_client import start_http_server
+        from templates import _chsdk  # Register all outcomes before the first scrape.
+
+        addr = os.getenv("CHSDK_METRICS_ADDR") or "0.0.0.0"
+        start_http_server(int(port or "9111"), addr=addr)
+    except Exception as exc:
+        bt.logging.warning(f"Could not start CHSDK metrics server: {exc}")
+
+
 def main():
     """Main entry point."""
     validator = Validator()
+    _start_chsdk_metrics()
     asyncio.run(validator.run())
 
 

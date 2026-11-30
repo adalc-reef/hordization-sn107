@@ -81,6 +81,21 @@ The check compares the VCF column header and all decompressed record lines in or
 It also streams each VCF through its own tabix index and verifies that indexed
 retrieval reproduces the sequential read.
 
+## Prometheus metrics
+
+Set `CHSDK_METRICS_PORT=9111` in the validator environment and restart the
+validator to enable scraping. An unset port disables the listener. An explicitly
+empty port selects 9111. `CHSDK_METRICS_ADDR` defaults to `0.0.0.0` so the
+node's Docker nginx can reach the host listener through its host gateway.
+Central Prometheus scrapes `/validator-metrics/` on nginx.
+
+`sn107_chsdk_remote_jobs_total` counts each remote call once. Its `outcome`
+label starts at zero for all four values. `succeeded` and `failed` reflect
+the terminal SDK job status, even if output retrieval or comparison later
+fails. `timeout` counts calls that exhaust their remote time budget before
+a terminal status is observed. `error` covers other interruptions and errors,
+including key, submission and network failures.
+
 ## Verification
 
 ```bash

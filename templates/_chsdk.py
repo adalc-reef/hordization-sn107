@@ -33,6 +33,25 @@ logger = logging.getLogger(__name__)
 DEFAULT_CHSDK_VALIDATOR_HOTKEY = "5Hjbf5s2Cb4xuYGLKUGVEkwQrMpSMYvnatJxVenMnjodtEKi"
 
 
+try:
+    from prometheus_client import Counter
+
+    REMOTE_JOBS = Counter("sn107_chsdk_remote_jobs_total", "Remote CHSDK job calls by outcome.", ["outcome"])
+    for outcome in ("succeeded", "failed", "timeout", "error"):
+        REMOTE_JOBS.labels(outcome)
+except Exception:
+    REMOTE_JOBS = None
+    logger.warning("Could not initialize CHSDK remote job metrics", exc_info=True)
+
+
+def _record_remote_job(outcome):
+    if REMOTE_JOBS is not None:
+        try:
+            REMOTE_JOBS.labels(outcome).inc()
+        except Exception:
+            logger.warning("Could not count CHSDK remote job", exc_info=True)
+
+
 def _remote_keys():
     """Use the validator's wallet options without changing its configuration code."""
     from bittensor_wallet import Wallet
@@ -191,7 +210,9 @@ class _Runner:
         round_label = ctx.round_id if ctx else round_id
         logger.info("CHSDK remote %s starting comparison round=%s miner=%s attempt=%s",
                     caller.name, round_label, caller.miner, spec.container_name)
-        remote = asyncio.create_task(_chsdk_compare.run_remote(ctx, spec, caller, remote_deadline, _remote_keys))
+        remote = asyncio.create_task(_chsdk_compare.run_remote(
+            ctx, spec, caller, remote_deadline, _remote_keys, _record_remote_job,
+        ))
         if ctx:
             ctx.users.add(remote)
             remote.add_done_callback(ctx.users.discard)

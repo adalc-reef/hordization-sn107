@@ -22,6 +22,13 @@ from tests.test_file_utils import CannedServer
 from utils.path_utils import safe_round_dir_name
 
 
+def remote_counts():
+    return {
+        sample.labels["outcome"]: sample.value
+        for sample in _chsdk.REMOTE_JOBS.collect()[0].samples
+        if sample.name == "sn107_chsdk_remote_jobs_total"
+    }
+
 
 def vcf(path, gt="0/1", sample="sample", header="local", contig="chr20", position=10, csi=False):
     text = path.with_suffix("")
@@ -258,6 +265,32 @@ def test_downloaded_index_and_local_outcomes(pair, runtime, caplog):
         call().result(2)
 
 
+def test_remote_job_counter(pair, monkeypatch):
+    _, store, state, call = pair
+    expected = remote_counts()
+    assert set(expected) == {"succeeded", "failed", "timeout", "error"}
+
+    def check_call(outcome):
+        assert call().result(2).returncode == 0
+        expected[outcome] += 1
+        assert remote_counts() == expected
+
+    def fail(*args):
+        raise OSError("unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_chsdk, "_remote_keys", fail)
+        check_call("error")
+    state.status = ComputeHordeJobStatus.REJECTED
+    check_call("failed")
+    state.status = ComputeHordeJobStatus.COMPLETED
+    monkeypatch.setattr(store, "retrieve", fail)
+    check_call("succeeded")
+
+    monkeypatch.setattr(_chsdk.REMOTE_JOBS, "labels", fail)
+    assert call().result(2).returncode == 0
+
+
 def test_bounded_wait_and_late_upload_retirement(pair, runtime):
     ctx, store, _, call = pair
     store.block_upload.clear()
@@ -287,6 +320,7 @@ def test_submission_and_retrieval_share_deadline(pair, caplog, monkeypatch, stag
             assert release_transfer.wait(8)
             return retrieve(*args)
         monkeypatch.setattr(store, "retrieve", blocked)
+    expected = remote_counts()
     ctx.deadline = time.monotonic() + 3.8
     start = time.monotonic()
     try:
@@ -296,6 +330,8 @@ def test_submission_and_retrieval_share_deadline(pair, caplog, monkeypatch, stag
     assert state.submitted.is_set()
     assert time.monotonic() - start < 4.8
     assert "TimeoutError" in caplog.text
+    expected["succeeded" if stage == "retrieval" else "timeout"] += 1
+    assert remote_counts() == expected
     _common.reap_live_containers()
     assert not store.objects
 

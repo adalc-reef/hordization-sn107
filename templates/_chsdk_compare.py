@@ -204,7 +204,7 @@ async def delete_keys(store, keys, delay=0):
                     logger.warning("CHSDK object cleanup failed key=%s: %s", key, exc, exc_info=True)
 
 
-async def _execute(ctx, spec, caller, deadline, remote_keys):
+async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
     volumes, output = ctx.inputs(spec, caller)
     store = await ctx.storage()
     if ctx.built_index:
@@ -219,6 +219,7 @@ async def _execute(ctx, spec, caller, deadline, remote_keys):
     files = {name: f"{prefix}/{name}" for name in (output.name, output.name + caller.index_suffix)}
     remaining = int(deadline - time.monotonic())
     if remaining < 3:
+        set_outcome("timeout")
         raise TimeoutError()
     download_budget = max(1, remaining // 5)
     upload_budget = max(1, remaining // 10)
@@ -247,10 +248,12 @@ async def _execute(ctx, spec, caller, deadline, remote_keys):
 
         await job.wait(status_callback=log_status)
         terminal = True
+        succeeded = job.status.is_successful()
+        set_outcome("succeeded" if succeeded else "failed")
         if job.result is not None:
             logger.info("CHSDK remote %s job=%s stdout=%r stderr=%r",
                         caller.name, job.uuid, job.result.stdout, job.result.stderr)
-        if not job.status.is_successful():
+        if not succeeded:
             logger.warning("CHSDK remote %s job=%s status=%s error=%s",
                            caller.name, job.uuid, job.status.value, job.error)
             raise Unavailable("remote job " + job.status.value)
@@ -290,19 +293,30 @@ async def _close_client(client):
         logger.warning("CHSDK client close failed: %s", exc, exc_info=True)
 
 
-async def run_remote(ctx, spec, caller, deadline, remote_keys):
+async def run_remote(ctx, spec, caller, deadline, remote_keys, record_job):
     started = time.monotonic()
+    outcome = None
+
+    def set_outcome(value):
+        nonlocal outcome
+        outcome = value
+
+    budget = None
     try:
         if ctx is None or ctx.closed or deadline is None:
             raise Unavailable("round inputs unavailable")
-        result = await asyncio.wait_for(_execute(ctx, spec, caller, deadline, remote_keys),
-                                        max(0, deadline - time.monotonic()))
+        async with asyncio.timeout(deadline - time.monotonic()) as budget:
+            result = await _execute(ctx, spec, caller, deadline, remote_keys, set_outcome)
         status = "ok"
     except (asyncio.CancelledError, Exception) as exc:
         result = None
         status = str(exc) if isinstance(exc, (Unavailable, StorageConfigurationError)) else type(exc).__name__
         logger.info("CHSDK remote %s attempt=%s stopped: %s", caller.name, spec.container_name, status,
                     exc_info=not isinstance(exc, (Unavailable, asyncio.CancelledError)))
+    finally:
+        if outcome is None:
+            outcome = "timeout" if budget is not None and budget.expired() else "error"
+        record_job(outcome)
     return result, status, time.monotonic() - started
 
 
