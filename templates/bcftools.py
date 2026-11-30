@@ -3,6 +3,7 @@ BCFtools mpileup/call variant caller template.
 
 Requires: Docker with bcftools and samtools images
 """
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Any
 import logging
@@ -35,6 +36,30 @@ def _quote_flags(flags: list[str]) -> str:
         # so the flag and its value are quoted as separate arguments.
         quoted.append(" ".join(shlex.quote(part) for part in flag.split(" ", 1)))
     return " ".join(quoted)
+
+
+@dataclass(frozen=True)
+class Pipeline:
+    bam: str
+    reference: str
+    output: str
+    region: str
+    threads: int
+    mpileup_flags: str
+    call_flags: str
+
+    def script(self, bam_dir="/data", ref_dir="/ref"):
+        bam = f"{bam_dir}/{shlex.quote(self.bam)}"
+        ref = f"{ref_dir}/{shlex.quote(self.reference)}"
+        output = f"/output/{shlex.quote(self.output)}"
+        return (
+            f"set -euo pipefail\n"
+            f"bcftools mpileup --threads {self.threads} -f {ref} -r {shlex.quote(self.region)} "
+            f"{self.mpileup_flags} -Ou {bam} "
+            f"| bcftools call --threads {self.threads} {self.call_flags} -Ou "
+            f"| bcftools norm --threads {self.threads} -f {ref} -Oz -o {output}\n"
+            f"bcftools index --threads {self.threads} {output}"
+        )
 
 
 def variant_call(
@@ -146,6 +171,7 @@ def variant_call(
             try:
                 index_result = run_container(
                     index_cmd,
+                    builds_bam_index=bam_path,
                     capture_output=True,
                     text=True,
                     timeout=300
@@ -159,6 +185,8 @@ def variant_call(
 
     # The pipeline (|) runs inside the Docker container shell, not on the host
     _cname1 = container_name("bcftools")
+    pipeline = Pipeline(bam_path.name, reference_path.name, output_vcf_path.name, region,
+                        threads, mpileup_flags_str, call_flags_str)
     bcftools_cmd = ["docker", "run", "--rm", "--name", _cname1]
     if is_arm:
         bcftools_cmd.extend(["--platform", "linux/amd64"])
@@ -169,17 +197,13 @@ def variant_call(
         "-v", f"{reference_path.parent}:/ref",
         "-v", f"{output_vcf_path.parent}:/output",
         "quay.io/biocontainers/bcftools:1.20--h8b25389_0",
-        "sh", "-lc",
-        f"set -euo pipefail\n"
-        f"bcftools mpileup --threads {threads} -f /ref/{shlex.quote(reference_path.name)} -r {shlex.quote(region)} {mpileup_flags_str} -Ou /data/{shlex.quote(bam_path.name)} "
-        f"| bcftools call --threads {threads} {call_flags_str} -Ou "
-        f"| bcftools norm --threads {threads} -f /ref/{shlex.quote(reference_path.name)} -Oz -o /output/{shlex.quote(output_vcf_path.name)}\n"
-        f"bcftools index --threads {threads} /output/{shlex.quote(output_vcf_path.name)}",
+        "sh", "-lc", pipeline.script(),
     ])
 
     try:
         result = run_container(
             bcftools_cmd,
+            bcftools_pipeline=pipeline,
             capture_output=True,
             text=True,
             timeout=timeout

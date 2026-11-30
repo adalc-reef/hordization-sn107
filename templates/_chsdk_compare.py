@@ -1,4 +1,4 @@
-"""Round inputs, remote job lifetime, and GATK record comparison.
+"""Round inputs, remote job lifetime, and caller record comparison.
 
 After binding, mutable execution state belongs to the CHSDK runner's event loop.
 """
@@ -92,6 +92,15 @@ class ComparisonRound:
             self.bam_identity = identity
         self.urls[path.name] = url
 
+    def record_built_index(self, bam):
+        if not self.closed and bam == self.bam:
+            self.urls.pop("round.bam.bai", None)
+            try:
+                self.built_index = bam.with_suffix(".bam.bai").is_file()
+            except OSError as exc:
+                self.built_index = False
+                logger.warning("CHSDK could not verify built index round=%s: %s", self.round_id, exc)
+
     def bind(self, generation, reference, region, remaining):
         self.generation = generation
         self.reference = reference
@@ -102,11 +111,8 @@ class ComparisonRound:
         path = self.bam.with_name(name).relative_to(self.base_dir)
         return HTTPInputVolume(url=url, cache_key=path.as_posix(), cache_ttl_seconds=ROUND_CACHE_TTL_SECONDS)
 
-    def inputs(self, spec):
-        args = list(spec.args)
-
-        def host_path(flag):
-            path = Path(args[args.index(flag) + 1])
+    def inputs(self, spec, caller):
+        def host_path(path):
             for volume in spec.volumes:
                 if path.parent == Path(volume.destination):
                     return volume.source / path.name
@@ -114,12 +120,15 @@ class ComparisonRound:
 
         chrom = self.region.split(":")[0]
         expected = Path("datasets/reference") / chrom / f"{chrom}.fa"
-        if (self.reference != self.base_dir / expected or host_path("-R") != self.reference
-                or host_path("-I") != self.bam or args[args.index("-L") + 1] != self.region):
+        if (self.reference != self.base_dir / expected or host_path(caller.reference) != self.reference
+                or host_path(caller.reads) != self.bam or caller.region != self.region):
             raise Unavailable("caller inputs differ from standard round inputs")
         refs = {Path(f["local"]): f["url"] for f in MINER_DATA_FILES}
         volumes = {}
-        for path in (expected, expected.with_suffix(".fa.fai"), expected.with_suffix(".dict")):
+        reference_files = [expected, expected.with_suffix(".fa.fai")]
+        if caller.name == "GATK":
+            reference_files.append(expected.with_suffix(".dict"))
+        for path in reference_files:
             local = self.base_dir / path
             if path not in refs or not local.is_file() or local.resolve() != local:
                 raise Unavailable("reference outside installer inventory or missing sidecar")
@@ -128,6 +137,8 @@ class ComparisonRound:
             )
 
         for name in ("round.bam", "round.bam.bai"):
+            if not self.bam.with_name(name).is_file():
+                raise Unavailable("missing round input " + name)
             if name.endswith(".bai") and self.built_index:
                 continue
             url = self.urls.get(name)
@@ -136,13 +147,10 @@ class ComparisonRound:
                 raise Unavailable("missing observed HTTP source for " + name)
             volumes[f"/volume/data/{name}"] = self.round_volume(name, url)
 
-        output = host_path("-O")
+        output = host_path(caller.output)
         if output.parent != self.bam.parent or not re.fullmatch(r"miner_[a-zA-Z0-9_-]+\.vcf\.gz", output.name):
             raise Unavailable("unknown miner output")
-        for flag, path in (("-R", f"/volume/reference/{expected.name}"), ("-I", "/volume/data/round.bam"),
-                           ("-O", f"/output/{output.name}")):
-            args[args.index(flag) + 1] = path
-        return volumes, args, output
+        return volumes, output
 
     async def storage(self):
         if self.store_task is None:
@@ -196,8 +204,8 @@ async def delete_keys(store, keys, delay=0):
                     logger.warning("CHSDK object cleanup failed key=%s: %s", key, exc, exc_info=True)
 
 
-async def _execute(ctx, spec, deadline, remote_keys):
-    volumes, args, output = ctx.inputs(spec)
+async def _execute(ctx, spec, caller, deadline, remote_keys):
+    volumes, output = ctx.inputs(spec, caller)
     store = await ctx.storage()
     if ctx.built_index:
         url = await ctx.index_url(store, deadline)
@@ -206,9 +214,9 @@ async def _execute(ctx, spec, deadline, remote_keys):
     with _common._live_lock:
         if ctx.closed or ctx.generation != _common._open_round:
             raise Unavailable("round closed")
-    miner = output.name.removeprefix("miner_").removesuffix(".vcf.gz")
+    miner = caller.miner
     prefix = f"{ctx.prefix}/{miner}/{uuid4().hex}"
-    files = {name: f"{prefix}/{name}" for name in (output.name, output.name + ".tbi")}
+    files = {name: f"{prefix}/{name}" for name in (output.name, output.name + caller.index_suffix)}
     remaining = int(deadline - time.monotonic())
     if remaining < 3:
         raise TimeoutError()
@@ -217,7 +225,7 @@ async def _execute(ctx, spec, deadline, remote_keys):
     job_spec = ComputeHordeJobSpec(
         executor_class=ExecutorClass.always_on__cpu__4c__8gb,
         job_namespace="SN107.0",
-        docker_image=spec.docker_image, args=args, artifacts_dir="",
+        docker_image=spec.docker_image, args=caller.worker_args, artifacts_dir="",
         input_volumes=volumes,
         output_volumes={f"/output/{n}": HTTPOutputVolume(http_method="PUT", url=store.sign("put_object", k, deadline))
                         for n, k in files.items()},
@@ -229,20 +237,22 @@ async def _execute(ctx, spec, deadline, remote_keys):
     pending = set(files.values())
     terminal = False
     try:
-        logger.info("CHSDK remote GATK submitting round=%s miner=%s attempt=%s validator=%s budget_seconds=%d",
-                    ctx.round_id, miner, spec.container_name, target, remaining)
+        logger.info("CHSDK remote %s submitting round=%s miner=%s attempt=%s validator=%s budget_seconds=%d",
+                    caller.name, ctx.round_id, miner, spec.container_name, target, remaining)
         job = await client.create_job(job_spec)
-        logger.info("CHSDK remote GATK submitted attempt=%s job=%s", spec.container_name, job.uuid)
+        logger.info("CHSDK remote %s submitted attempt=%s job=%s", caller.name, spec.container_name, job.uuid)
 
         def log_status(remote_job, entry):
-            logger.info("CHSDK remote GATK job=%s status=%s", remote_job.uuid, entry.status.value)
+            logger.info("CHSDK remote %s job=%s status=%s", caller.name, remote_job.uuid, entry.status.value)
 
         await job.wait(status_callback=log_status)
         terminal = True
         if job.result is not None:
-            logger.info("CHSDK remote GATK job=%s stdout=%r stderr=%r", job.uuid, job.result.stdout, job.result.stderr)
+            logger.info("CHSDK remote %s job=%s stdout=%r stderr=%r",
+                        caller.name, job.uuid, job.result.stdout, job.result.stderr)
         if not job.status.is_successful():
-            logger.warning("CHSDK remote GATK job=%s status=%s error=%s", job.uuid, job.status.value, job.error)
+            logger.warning("CHSDK remote %s job=%s status=%s error=%s",
+                           caller.name, job.uuid, job.status.value, job.error)
             raise Unavailable("remote job " + job.status.value)
         directory = tempfile.TemporaryDirectory(prefix="minos-chsdk-")
         error = None
@@ -250,9 +260,9 @@ async def _execute(ctx, spec, deadline, remote_keys):
             try:
                 if await asyncio.to_thread(store.retrieve, key, directory, name, deadline):
                     pending.remove(key)
-                logger.info("CHSDK remote GATK job=%s retrieved=%s", job.uuid, name)
+                logger.info("CHSDK remote %s job=%s retrieved=%s", caller.name, job.uuid, name)
             except Exception as exc:
-                logger.warning("CHSDK remote GATK job=%s retrieval failed for %s: %s", job.uuid, name, exc,
+                logger.warning("CHSDK remote %s job=%s retrieval failed for %s: %s", caller.name, job.uuid, name, exc,
                                exc_info=True)
                 error = f"retrieving {name} failed ({type(exc).__name__})"
         if error is not None:
@@ -280,23 +290,23 @@ async def _close_client(client):
         logger.warning("CHSDK client close failed: %s", exc, exc_info=True)
 
 
-async def run_remote(ctx, spec, deadline, remote_keys):
+async def run_remote(ctx, spec, caller, deadline, remote_keys):
     started = time.monotonic()
     try:
         if ctx is None or ctx.closed or deadline is None:
             raise Unavailable("round inputs unavailable")
-        result = await asyncio.wait_for(_execute(ctx, spec, deadline, remote_keys),
+        result = await asyncio.wait_for(_execute(ctx, spec, caller, deadline, remote_keys),
                                         max(0, deadline - time.monotonic()))
         status = "ok"
     except (asyncio.CancelledError, Exception) as exc:
         result = None
         status = str(exc) if isinstance(exc, (Unavailable, StorageConfigurationError)) else type(exc).__name__
-        logger.info("CHSDK remote GATK attempt=%s stopped: %s", spec.container_name, status,
+        logger.info("CHSDK remote %s attempt=%s stopped: %s", caller.name, spec.container_name, status,
                     exc_info=not isinstance(exc, (Unavailable, asyncio.CancelledError)))
     return result, status, time.monotonic() - started
 
 
-def fingerprint(path, deadline):
+def fingerprint(path, deadline, index_suffix=".tbi"):
     """Verify indexed retrieval against a complete sequential read of this VCF."""
     import pysam
 
@@ -316,7 +326,7 @@ def fingerprint(path, deadline):
 
     records, retrieved = hashlib.sha256(), hashlib.sha256()
     contigs = set()
-    with gzip.open(path, "rb") as stream, pysam.TabixFile(str(path), index=str(path) + ".tbi") as indexed:
+    with gzip.open(path, "rb") as stream, pysam.TabixFile(str(path), index=str(path) + index_suffix) as indexed:
         for header in stream:
             if time.monotonic() >= deadline:
                 raise TimeoutError()
@@ -339,8 +349,8 @@ def fingerprint(path, deadline):
     return header.rstrip(b"\r\n"), records.digest()
 
 
-def compare(directory, output, deadline):
+def compare(directory, output, deadline, index_suffix=".tbi"):
     with directory:
-        local = fingerprint(output, deadline)
-        remote = fingerprint(Path(directory.name) / output.name, deadline)
+        local = fingerprint(output, deadline, index_suffix)
+        remote = fingerprint(Path(directory.name) / output.name, deadline, index_suffix)
         return "match" if local == remote else "mismatch"

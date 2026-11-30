@@ -1,4 +1,4 @@
-"""Local Compute Horde runner with a round-scoped GATK comparison."""
+"""Local Compute Horde runner with a round-scoped caller comparison."""
 
 import argparse
 import asyncio
@@ -25,6 +25,7 @@ from compute_horde_sdk.v1.local import (
 )
 
 from . import _common, _chsdk_compare
+from ._chsdk_callers import primary_caller
 from ._chsdk_compare import ComparisonRound
 
 logger = logging.getLogger(__name__)
@@ -169,25 +170,28 @@ class _Runner:
     def call(self, coroutine):
         return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result()
 
-    async def run(self, cmd, spec, output, round_id, deadline, timeout, check):
-        is_gatk = (spec.docker_image.startswith("broadinstitute/gatk:")
-                   and spec.args[:2] == ("gatk", "--java-options") and spec.args[3:4] == ("HaplotypeCaller",))
-        if not is_gatk:
-            return await self.run_local(cmd, spec, output, round_id, deadline, timeout, check)
-
-        started = time.monotonic()
+    async def run(self, cmd, spec, output, round_id, deadline, timeout, check,
+                  bcftools_pipeline=None, builds_bam_index=None):
         with _common._live_lock:
             ctx = self.rounds.get(round_id) if round_id == _common._open_round else None
+        try:
+            caller = primary_caller(spec, bcftools_pipeline)
+        except (ValueError, IndexError, KeyError) as exc:
+            logger.warning("CHSDK unavailable caller arguments attempt=%s: %s", spec.container_name, exc)
+            caller = None
+        if caller is None:
+            local = await self.run_local(cmd, spec, output, round_id, deadline, timeout, check)
+            if ctx and builds_bam_index is not None and local.returncode == 0:
+                ctx.record_built_index(builds_bam_index)
+            return local
+
+        started = time.monotonic()
         deadlines = [d for d in (deadline, ctx.deadline if ctx else None) if d is not None]
         remote_deadline = min(deadlines, default=None)
-        miner = "unknown"
-        if "-O" in spec.args[:-1]:
-            filename = spec.args[spec.args.index("-O") + 1].rsplit("/", 1)[-1]
-            miner = filename.removeprefix("miner_").removesuffix(".vcf.gz")
         round_label = ctx.round_id if ctx else round_id
-        logger.info("CHSDK remote GATK starting comparison round=%s miner=%s attempt=%s",
-                    round_label, miner, spec.container_name)
-        remote = asyncio.create_task(_chsdk_compare.run_remote(ctx, spec, remote_deadline, _remote_keys))
+        logger.info("CHSDK remote %s starting comparison round=%s miner=%s attempt=%s",
+                    caller.name, round_label, caller.miner, spec.container_name)
+        remote = asyncio.create_task(_chsdk_compare.run_remote(ctx, spec, caller, remote_deadline, _remote_keys))
         if ctx:
             ctx.users.add(remote)
             remote.add_done_callback(ctx.users.discard)
@@ -213,16 +217,16 @@ class _Runner:
                     result[0].cleanup()
                     reason = "local caller failed"
                 else:
-                    outcome = await asyncio.wait_for(asyncio.to_thread(_chsdk_compare.compare, *result,
-                                                                       remote_deadline),
-                                                     _common._remaining(remote_deadline))
+                    comparison = asyncio.to_thread(_chsdk_compare.compare, *result,
+                                                   remote_deadline, caller.index_suffix)
+                    outcome = await asyncio.wait_for(comparison, _common._remaining(remote_deadline))
                     reason = ("VCF columns or records differ" if outcome == "mismatch" else
                               "indexed VCF columns and records agree")
             except (asyncio.CancelledError, Exception) as exc:
                 reason = str(exc) if isinstance(exc, _chsdk_compare.Unavailable) else type(exc).__name__
-            logger.info("GATK comparison round=%s miner=%s attempt=%s local=%s local_seconds=%.3f "
+            logger.info("%s comparison round=%s miner=%s attempt=%s local=%s local_seconds=%.3f "
                         "remote=%s remote_seconds=%.3f result=%s reason=%s",
-                        round_label, miner, spec.container_name, local_status, local_elapsed,
+                        caller.name, round_label, caller.miner, spec.container_name, local_status, local_elapsed,
                         remote_status, remote_elapsed, outcome, reason)
 
     async def run_local(self, cmd, spec, output, round_id, deadline, timeout, check):
@@ -335,7 +339,7 @@ def finish_round(ctx):
     runner.call(finish())
 
 
-def run_container(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+def run_container(cmd: list[str], *, bcftools_pipeline=None, builds_bam_index=None, **kwargs) -> subprocess.CompletedProcess:
     timeout = kwargs.get("timeout")
     deadline = None if timeout is None else time.monotonic() + timeout
     output = _Output(kwargs)
@@ -344,6 +348,7 @@ def run_container(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
     try:
         return runner.call(runner.run(
             cmd, spec, output, _common._job_round.get(), deadline, timeout, kwargs.get("check", False),
+            bcftools_pipeline, builds_bam_index,
         ))
     except (KeyboardInterrupt, SystemExit):
         # Interruption of the synchronous waiter does not cancel the CHSDK task.

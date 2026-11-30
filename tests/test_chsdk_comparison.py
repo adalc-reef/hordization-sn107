@@ -14,7 +14,7 @@ pytest.importorskip("compute_horde_sdk")
 import pysam
 from compute_horde_sdk.v1 import ComputeHordeJobStatus
 from compute_horde_sdk.v1.local import LocalJobCancelledError
-from templates import _chsdk, _chsdk_compare as comparison, _common
+from templates import _chsdk, _chsdk_compare as comparison, _common, bcftools, deepvariant
 from templates._chsdk_storage import Store
 from tests.test_chsdk import Engine, runtime
 from tests.test_chsdk_gatk_docker import inputs
@@ -23,13 +23,13 @@ from utils.path_utils import safe_round_dir_name
 
 
 
-def vcf(path, gt="0/1", sample="sample", header="local", contig="chr20", position=10):
+def vcf(path, gt="0/1", sample="sample", header="local", contig="chr20", position=10, csi=False):
     text = path.with_suffix("")
     text.write_text(f"##fileformat=VCFv4.2\n##source={header}\n"
                     "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + sample + "\n"
                     + f"{contig}\t{position}\t.\tA\tC\t60\tPASS\t.\tGT\t{gt}\n")
     pysam.tabix_compress(str(text), str(path), force=True)
-    pysam.tabix_index(str(path), preset="vcf", force=True)
+    pysam.tabix_index(str(path), preset="vcf", force=True, csi=csi)
 
 
 @pytest.mark.parametrize("source", ["primary", "backup", "built"])
@@ -125,7 +125,7 @@ def pair(runtime, tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(comparison, "Store", lambda: store)
     monkeypatch.setattr(_chsdk, "_remote_keys", lambda: ("signer", "target"))
     state = SimpleNamespace(specs=[], status=ComputeHordeJobStatus.COMPLETED, genotype="0/1",
-                            submitted=threading.Event(), stalled=None)
+                            submitted=threading.Event(), stalled=None, bad_index=False)
     outdir = tmp_path / "remote"
     outdir.mkdir()
 
@@ -148,9 +148,11 @@ def pair(runtime, tmp_path, monkeypatch, caplog):
             for dest, vol in spec.output_volumes.items():
                 key = vol.url.removeprefix("https://storage.test/")
                 path = outdir / Path(dest).name
-                if not dest.endswith(".tbi"):
-                    vcf(path, gt=state.genotype, header="remote")
-                store.objects[key] = path.read_bytes()
+                if dest.endswith(".vcf.gz"):
+                    vcf(path, gt=state.genotype, header="remote", csi=dest + ".csi" in spec.output_volumes)
+                    store.objects[key] = path.read_bytes()
+                else:
+                    store.objects[key] = b"invalid" if state.bad_index else path.read_bytes()
             return self
 
         @property
@@ -310,16 +312,17 @@ def test_legacy_and_unknown_bam_sources(pair, caplog):
     assert caplog.text.count("result=unavailable") == 2
 
 
-def test_sample_identity_and_index(tmp_path):
+@pytest.mark.parametrize("index", [".tbi", ".csi"])
+def test_sample_identity_and_index(tmp_path, index):
     a, b = (tmp_path / f"{stem}.vcf.gz" for stem in "ab")
     deadline = time.monotonic() + 10
-    vcf(a)
-    vcf(b, sample="other")
-    assert comparison.fingerprint(a, deadline) != comparison.fingerprint(b, deadline)
-    vcf(b, position=90000)
-    Path(str(a) + ".tbi").write_bytes(Path(str(b) + ".tbi").read_bytes())
+    vcf(a, csi=index == ".csi")
+    vcf(b, sample="other", csi=index == ".csi")
+    assert comparison.fingerprint(a, deadline, index) != comparison.fingerprint(b, deadline, index)
+    vcf(b, position=90000, csi=index == ".csi")
+    Path(str(a) + index).write_bytes(Path(str(b) + index).read_bytes())
     with pytest.raises((comparison.Unavailable, ValueError)):
-        comparison.fingerprint(a, deadline)
+        comparison.fingerprint(a, deadline, index)
 
 
 def test_partial_retrieval_and_cleanup_retry(pair, caplog, monkeypatch):
@@ -395,3 +398,110 @@ def test_delayed_watchdog_preserves_new_generation(pair):
     new = _common.begin_round()
     assert previous.run(_common.reap_live_containers) == 0
     assert _common._open_round == new
+
+
+@pytest.mark.parametrize("module,suffix", [(bcftools, ".csi"), (deepvariant, ".tbi")])
+@pytest.mark.parametrize("scenario", ["match", "mismatch", "invalid local index", "invalid remote index",
+                                      "remote failure", "remote timeout", "local failure"])
+def test_primary_caller_outcomes(pair, runtime, caplog, module, suffix, scenario):
+    ctx, store, state, _ = pair
+    ctx.reference.with_suffix(".dict").unlink()  # GATK-only sidecar
+    ctx.built_index = False
+    ctx.urls["round.bam.bai"] = "https://platform.test/accepted-index"
+    output = ctx.bam.parent / "miner_test_key.vcf.gz"
+    vcf(output, csi=suffix == ".csi")
+    if scenario == "mismatch":
+        state.genotype = "1/1"
+    elif scenario == "invalid local index":
+        Path(str(output) + suffix).write_bytes(b"corrupt")
+    elif scenario == "invalid remote index":
+        state.bad_index = True
+    elif scenario == "remote failure":
+        state.status = ComputeHordeJobStatus.REJECTED
+    elif scenario == "remote timeout":
+        ctx.deadline = time.monotonic() + 3.8
+        state.stalled = "wait"
+    elif scenario == "local failure":
+        runtime[1].append(Engine(returncode=7))
+
+    result = module.variant_call(ctx.bam, ctx.reference, output, ctx.region, {
+        "threads": 2, "memory_gb": 8, "timeout": 15,
+        "bcftools_options": {"min_MQ": 11, "variants_only": True},
+        "deepvariant_options": {"model_type": "WES", "min_mapping_quality": 11, "qual_filter": 2.0},
+    })
+    assert result["success"] == (scenario != "local failure")
+    outcome = scenario if scenario in ("match", "mismatch") else "unavailable"
+    caller = "BCFtools" if module is bcftools else "DeepVariant"
+    assert f"{caller} comparison round=round miner=test_key attempt=" in caplog.text
+    assert f"result={outcome} reason=" in caplog.text
+    spec, = state.specs
+    assert spec.executor_class.value == "always_on.cpu.4c.8gb"
+    assert set(spec.input_volumes) == {"/volume/data/round.bam", "/volume/data/round.bam.bai",
+                                       "/volume/reference/chr20.fa", "/volume/reference/chr20.fa.fai"}
+    assert spec.input_volumes["/volume/data/round.bam.bai"].url == ctx.urls["round.bam.bai"]
+    assert not any(op == "upload" for op, _ in store.events)
+    remote_output = "/output/" + output.name
+    assert set(spec.output_volumes) == {remote_output, remote_output + suffix}
+    if scenario == "match":
+        keys = [vol.url.removeprefix("https://storage.test/") for vol in spec.output_volumes.values()]
+        assert store.events == [("get", keys[0]), ("delete", keys[0]), ("get", keys[1]), ("delete", keys[1])]
+    if module is bcftools:
+        assert spec.args == ["sh", "-lc",
+            "set -euo pipefail\nbcftools mpileup --threads 2 -f /volume/reference/chr20.fa -r chr20:1-100 "
+            "-q 11 -Ou /volume/data/round.bam | bcftools call --threads 2 -m -v -Ou "
+            "| bcftools norm --threads 2 -f /volume/reference/chr20.fa -Oz -o " + remote_output
+            + "\nbcftools index --threads 2 " + remote_output]
+    else:
+        assert spec.args == ["/opt/deepvariant/bin/run_deepvariant", "--model_type=WES",
+            "--ref=/volume/reference/chr20.fa", "--reads=/volume/data/round.bam", "--output_vcf=" + remote_output,
+            "--output_gvcf=/output/miner_test_key.g.vcf.gz",
+            "--intermediate_results_dir=/output/dv_intermediate_miner_test_key", "--num_shards=2",
+            "--regions=chr20:1-100", "--make_examples_extra_args=min_mapping_quality=11",
+            "--postprocess_variants_extra_args=qual_filter=2.0"]
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_bcftools_fallback_provenance(pair, runtime, monkeypatch, rc):
+    ctx, store, state, _ = pair
+    ctx.built_index = False
+    index = ctx.bam.with_suffix(".bam.bai")
+    index.unlink()
+    run_local = runtime[0].run_local
+
+    async def local(cmd, spec, *args):
+        if spec.args[:2] == ("samtools", "index"):
+            assert not state.specs and not ctx.built_index
+            pysam.index(str(ctx.bam))
+            runtime[1].append(Engine(returncode=rc))
+        return await run_local(cmd, spec, *args)
+
+    monkeypatch.setattr(runtime[0], "run_local", local)
+    for miner in ("first", "second") if rc == 0 else ("first",):
+        output = ctx.bam.parent / f"miner_{miner}.vcf.gz"
+        vcf(output, csi=True)
+        result = bcftools.variant_call(ctx.bam, ctx.reference, output, ctx.region, {"threads": 1})
+        assert result["success"] == (rc == 0)
+    assert ctx.built_index == (rc == 0)
+    if rc:
+        assert "Failed to create BAM index" in result["error"]
+        assert not state.specs and not store.events
+    else:
+        assert len(state.specs) == 2
+        assert store.events.count(("upload", ctx.index_key)) == 1
+        for job in state.specs:
+            assert job.input_volumes["/volume/data/round.bam.bai"].url.endswith(ctx.index_key)
+        _chsdk.finish_round(ctx)
+        assert not store.objects
+
+
+@pytest.mark.parametrize("index", [".tbi", ".csi"])
+def test_records_at_same_position_compared_in_order(tmp_path, index):
+    header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+    rows = [f"chr20\t10\t.\tA\t{alt}\t.\tPASS\t.\n" for alt in ("C", "G")]
+    fingerprints = []
+    for name, records in [("local", rows), ("remote", reversed(rows))]:
+        plain = tmp_path / f"{name}.vcf"
+        plain.write_text(header + "".join(records))
+        path = pysam.tabix_index(str(plain), preset="vcf", csi=index == ".csi")
+        fingerprints.append(comparison.fingerprint(Path(path), time.monotonic() + 5, index))
+    assert fingerprints[0] != fingerprints[1]

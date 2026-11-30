@@ -1,4 +1,4 @@
-"""Disposable GATK calls through the real v1 serializer, Docker and a local S3 emulator."""
+"""Disposable caller comparisons through the real v1 serializer, Docker and a local S3 emulator."""
 import asyncio
 import json
 from pathlib import Path
@@ -72,8 +72,9 @@ def inputs(base, bam):
     return ref
 
 
-@pytest.mark.parametrize("scoring_error", [False, True])
-def test_pair_with_http_volumes(tmp_path, monkeypatch, caplog, endpoint, scoring_error):
+@pytest.mark.parametrize("tool,scoring_error", [("gatk", False), ("gatk", True),
+                                                ("bcftools", False), ("deepvariant", False)])
+def test_pair_with_http_volumes(tmp_path, monkeypatch, caplog, endpoint, request, tool, scoring_error):
     import boto3
     import pysam
     from neurons import validator as deployed
@@ -109,17 +110,29 @@ def test_pair_with_http_volumes(tmp_path, monkeypatch, caplog, endpoint, scoring
     monkeypatch.setattr(_chsdk, "_remote_keys", lambda: (key, key.ss58_address))
     worker = tmp_path / "worker"
     (worker / "output").mkdir(parents=True)
+    if tool == "deepvariant":
+        # The image creates its own intermediate directory as root. Return
+        # ownership of the disposable worker output to pytest for teardown.
+        def restore_owner():
+            subprocess.run(["docker", "run", "--rm", "-v", f"{worker}/output:/output",
+                            "--entrypoint", "chown", "google/deepvariant:1.5.0",
+                            "-R", f"{os.getuid()}:{os.getgid()}", "/output"],
+                           check=True, capture_output=True, timeout=30)
+        request.addfinalizer(restore_owner)
     miner = key.ss58_address
     filename = f"miner_{miner}.vcf.gz"
     region = "chr20:201-601"
 
     async def execute(body):
         volumes = body["volumes"]
-        assert len(volumes) == 5
-        assert {v["relative_path"] for v in volumes} == {
+        expected_paths = {
             "data/round.bam", "data/round.bam.bai", "reference/chr20.fa",
-            "reference/chr20.fa.fai", "reference/chr20.dict",
+            "reference/chr20.fa.fai",
         }
+        if tool == "gatk":
+            expected_paths.add("reference/chr20.dict")
+        assert {v["relative_path"] for v in volumes} == expected_paths
+        assert len(volumes) == len(expected_paths)
         for volume in volumes:
             assert volume["volume_type"] == "single_file"
             path = Path(volume["relative_path"])
@@ -132,14 +145,29 @@ def test_pair_with_http_volumes(tmp_path, monkeypatch, caplog, endpoint, scoring
             downloader = VolumeDownloader.for_volume(SingleFileVolume.model_validate(volume))
             await downloader.download(worker / "volume")
         args = body["args"]
-        assert args == ["gatk", "--java-options", "-Xmx1638m", "HaplotypeCaller",
-                        "-R", "/volume/reference/chr20.fa", "-I", "/volume/data/round.bam",
-                        "-O", "/output/" + filename, "--native-pair-hmm-threads", "1",
-                        "-L", region, "--min-base-quality-score", "12"]
-        await asyncio.to_thread(subprocess.run, ["docker", "run", "--rm", "-v", f"{worker}/volume:/volume:ro",
-                        "-v", f"{worker}/output:/output", body["docker_image"], *args],
-                       check=True, capture_output=True, timeout=60)
-        assert {upload["relative_path"] for upload in body["uploads"]} == {filename, filename + ".tbi"}
+        if tool == "gatk":
+            assert args == ["gatk", "--java-options", "-Xmx1638m", "HaplotypeCaller",
+                            "-R", "/volume/reference/chr20.fa", "-I", "/volume/data/round.bam",
+                            "-O", "/output/" + filename, "--native-pair-hmm-threads", "1",
+                            "-L", region, "--min-base-quality-score", "12"]
+        elif tool == "bcftools":
+            assert args[:2] == ["sh", "-lc"] and len(args) == 3
+            assert "-Ou /volume/data/round.bam | bcftools call" in args[2]
+            assert args[2].count("-f /volume/reference/chr20.fa") == 2
+        else:
+            assert "--reads=/volume/data/round.bam" in args
+            assert "--ref=/volume/reference/chr20.fa" in args
+            assert "--make_examples_extra_args=min_mapping_quality=5" in args
+            assert "--postprocess_variants_extra_args=qual_filter=1.0" in args
+        assert body["executor_class"] == "always_on.cpu.4c.8gb"
+        run = await asyncio.to_thread(subprocess.run, [
+            "docker", "run", "--rm", "--cpus=4", "--memory=8g",
+            "-v", f"{worker}/volume:/volume:ro", "-v", f"{worker}/output:/output",
+            body["docker_image"], *args,
+        ], capture_output=True, timeout=body["execution_time_limit"])
+        assert run.returncode == 0, run.stderr[-3000:]
+        index = ".csi" if tool == "bcftools" else ".tbi"
+        assert {upload["relative_path"] for upload in body["uploads"]} == {filename, filename + index}
 
     async def facilitator(self, method, url, **kwargs):
         assert (method, url) == ("POST", "/api/v1/job-docker/")
@@ -156,11 +184,21 @@ def test_pair_with_http_volumes(tmp_path, monkeypatch, caplog, endpoint, scoring
     # Run the deployed preparation, generation binding, fan-out and finally.
     # Isolate the platform, hap.py and chain publication at their boundaries.
     round_id = "2026-01-21T12:00:00+00:00"
-    submission = dict(miner_hotkey=miner, tool_name="gatk", tool_config={"gatk_options": {"min_base_quality_score": 12}})
+    options = {
+        "gatk": {"min_base_quality_score": 12},
+        "bcftools": {"min_MQ": 10, "variants_only": True},
+        "deepvariant": {"min_mapping_quality": 5, "qual_filter": 1.0},
+    }
+    submission = dict(miner_hotkey=miner, tool_name=tool, tool_config={f"{tool}_options": options[tool]})
     truth_url = publish(truth_gz)
     data = dict(region=region, submissions=[submission], bam_presigned_url=publish(bam),
                 truth_vcf_presigned_url=truth_url, truth_vcf_index_presigned_url=publish(Path(str(truth_gz) + ".tbi")),
                 mutations_vcf_presigned_url=truth_url)
+    if tool == "deepvariant":
+        data["bam_index_presigned_url"] = publish(Path(str(bam) + ".bai"))
+    elif tool == "bcftools":
+        # Round prep leaves the BAI missing; the real local samtools helper builds it.
+        monkeypatch.setattr(pysam, "index", Mock(side_effect=OSError("prep index failed")))
     validator = object.__new__(deployed.Validator)
     validator.platform_client = SimpleNamespace(get_assignment=AsyncMock(return_value={}),
                                                 get_round_submissions=AsyncMock(return_value=data),
@@ -171,10 +209,10 @@ def test_pair_with_http_volumes(tmp_path, monkeypatch, caplog, endpoint, scoring
     validator._adopt_round_pin = Mock()
     validator._score_tracker_snapshot = Mock(return_value={})
     validator._finalize_round_scores = AsyncMock(return_value=True)
-    validator._scoring_cfg = dict(concurrency=1, threads_per_job=1, mem_per_job_gb=2)
+    validator._scoring_cfg = dict(concurrency=1, threads_per_job=1, mem_per_job_gb=8 if tool == "deepvariant" else 2)
     validator.happy_scorer = SimpleNamespace(score_vcf=Mock(return_value=None))
     monkeypatch.setattr(deployed, "BASE_DIR", tmp_path)
-    monkeypatch.setattr(deployed, "VALIDATOR_VARIANT_CALLING_TIMEOUT_SECONDS", 60)
+    monkeypatch.setattr(deployed, "VALIDATOR_VARIANT_CALLING_TIMEOUT_SECONDS", 240 if tool == "deepvariant" else 60)
     if scoring_error:
         score_miner = validator._score_single_miner
 

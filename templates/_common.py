@@ -79,7 +79,7 @@ def _chsdk_runner():
     return _chsdk
 
 
-def run_container(cmd: List[str], **kwargs) -> subprocess.CompletedProcess:
+def run_container(cmd: List[str], *, bcftools_pipeline=None, builds_bam_index=None, **kwargs) -> subprocess.CompletedProcess:
     """Run a `docker run --name ...` command the way subprocess.run would.
 
     Inside a scoring round the container is created first, registered only if
@@ -93,7 +93,8 @@ def run_container(cmd: List[str], **kwargs) -> subprocess.CompletedProcess:
     """
     runner = _chsdk_runner()
     if runner is not None:
-        return runner.run_container(cmd, **kwargs)
+        return runner.run_container(cmd, bcftools_pipeline=bcftools_pipeline,
+                                    builds_bam_index=builds_bam_index, **kwargs)
     round_id = _job_round.get()
     if round_id is None:
         return subprocess.run(cmd, **kwargs)

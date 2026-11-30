@@ -19,12 +19,20 @@ def inputs(tmp_path):
 
 def capture(monkeypatch, module, after=None):
     calls = []
-    def run(cmd, **kwargs):
+    def run(cmd, *, bcftools_pipeline=None, builds_bam_index=None, **kwargs):
         spec = _chsdk.parse_command(cmd)
         _chsdk._Output(kwargs)
         # Compare against the untouched suffix of the original argument list.
         image_index = cmd.index(spec.docker_image)
         assert spec.args == tuple(cmd[image_index + 1:])
+        caller = _chsdk.primary_caller(spec, bcftools_pipeline)
+        if module in (gatk, deepvariant):
+            assert caller.name.lower() == module.__name__.split(".")[-1]
+        elif bcftools_pipeline:
+            assert caller.name == "BCFtools"
+            assert "-Ou /volume/data/'sample reads.bam' | bcftools call" in caller.worker_args[-1]
+        else:
+            assert caller is None
         calls.append((spec, kwargs))
         if after:
             after(spec, kwargs)

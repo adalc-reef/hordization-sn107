@@ -1159,7 +1159,7 @@ class Validator:
                 import pysam
                 pysam.index(str(bam_path))  # writes round.bam.bai next to the BAM
                 if comparison:
-                    comparison.built_index = True
+                    comparison.record_built_index(bam_path)
             except Exception as e:
                 bt.logging.warning(f"Round {round_id}: BAM index build failed (continuing): {e}")
 
