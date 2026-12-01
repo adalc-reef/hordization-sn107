@@ -2,6 +2,7 @@
 import asyncio
 import gzip
 import io
+import logging
 import threading
 import time
 from contextvars import copy_context
@@ -119,7 +120,8 @@ class MemoryStore(Store):
 @pytest.fixture
 def pair(runtime, tmp_path, monkeypatch, caplog):
     runner, queued, _, launch, _ = runtime
-    caplog.set_level("DEBUG", logger=_chsdk.__name__)
+    caplog.set_level(logging.WARNING)
+    caplog.set_level(logging.INFO, logger="bittensor")
     ctx = comparison.ComparisonRound("round", tmp_path)
     bam = tmp_path / "output" / "scoring" / safe_round_dir_name(ctx.round_id) / "round.bam"
     ref = inputs(tmp_path, bam)
@@ -137,7 +139,7 @@ def pair(runtime, tmp_path, monkeypatch, caplog):
     outdir.mkdir()
 
     class Client:
-        result = None
+        result = SimpleNamespace(stdout="worker output", stderr="")
         error = None
 
         def __init__(self, **kwargs):
@@ -245,6 +247,12 @@ def test_downloaded_index_and_local_outcomes(pair, runtime, caplog):
     state.genotype = "1/1"
     local = call().result(2)
     assert local.returncode == 0 and local.stdout == b"stdout\r\n"
+    info = [message for name, level, message in caplog.record_tuples
+            if name == "bittensor" and level == logging.INFO]
+    for event in ("starting comparison round=round", "submitting round=round", "submitted attempt=",
+                  "job=test-job-1 status=completed", "stdout='worker output' stderr=''",
+                  "job=test-job-1 retrieved=miner_full_hotkey.vcf.gz.tbi"):
+        assert any(event in message for message in info), event
     assert "result=mismatch" in caplog.text
     index = state.specs[-1].input_volumes["/volume/data/round.bam.bai"]
     assert index.url == ctx.urls["round.bam.bai"]
@@ -253,6 +261,8 @@ def test_downloaded_index_and_local_outcomes(pair, runtime, caplog):
     assert not any(op == "upload" for op, _ in store.events)
     state.status = ComputeHordeJobStatus.REJECTED
     assert call().result(2).returncode == 0
+    assert any("stopped: remote job rejected" in message for name, level, message in caplog.record_tuples
+               if name == "bittensor" and level == logging.INFO)
     assert "result=unavailable reason=remote job rejected" in caplog.text
     state.status = ComputeHordeJobStatus.COMPLETED
     runtime[1].append(Engine(returncode=23))
@@ -468,8 +478,10 @@ def test_primary_caller_outcomes(pair, runtime, caplog, module, suffix, scenario
     assert result["success"] == (scenario != "local failure")
     outcome = scenario if scenario in ("match", "mismatch") else "unavailable"
     caller = "BCFtools" if module is bcftools else "DeepVariant"
-    assert f"{caller} comparison round=round miner=test_key attempt=" in caplog.text
-    assert f"result={outcome} reason=" in caplog.text
+    summary, = [record for record in caplog.records if "result=" in record.getMessage()]
+    assert (summary.name, summary.levelno) == ("bittensor", logging.INFO)
+    assert f"{caller} comparison round=round miner=test_key attempt=" in summary.getMessage()
+    assert f"result={outcome} reason=" in summary.getMessage()
     spec, = state.specs
     assert spec.executor_class.value == "always_on.cpu.4c.8gb"
     assert set(spec.input_volumes) == {"/volume/data/round.bam", "/volume/data/round.bam.bai",

@@ -5,13 +5,13 @@ import asyncio
 import codecs
 import io
 import locale
-import logging
 import os
 import subprocess
 import sys
 import threading
 import time
 
+import bittensor as bt
 from compute_horde_sdk.v1.local import (
     LocalDockerJobSpec,
     LocalBindVolume,
@@ -28,8 +28,6 @@ from . import _common, _chsdk_compare
 from ._chsdk_callers import primary_caller
 from ._chsdk_compare import ComparisonRound
 
-logger = logging.getLogger(__name__)
-
 DEFAULT_CHSDK_VALIDATOR_HOTKEY = "5Hjbf5s2Cb4xuYGLKUGVEkwQrMpSMYvnatJxVenMnjodtEKi"
 
 
@@ -41,7 +39,7 @@ try:
         REMOTE_JOBS.labels(outcome)
 except Exception:
     REMOTE_JOBS = None
-    logger.warning("Could not initialize CHSDK remote job metrics", exc_info=True)
+    bt.logging.warning("Could not initialize CHSDK remote job metrics", exc_info=True)
 
 
 def _record_remote_job(outcome):
@@ -49,7 +47,7 @@ def _record_remote_job(outcome):
         try:
             REMOTE_JOBS.labels(outcome).inc()
         except Exception:
-            logger.warning("Could not count CHSDK remote job", exc_info=True)
+            bt.logging.warning("Could not count CHSDK remote job", exc_info=True)
 
 
 def _remote_keys():
@@ -196,7 +194,7 @@ class _Runner:
         try:
             caller = primary_caller(spec, bcftools_pipeline)
         except (ValueError, IndexError, KeyError) as exc:
-            logger.warning("CHSDK unavailable caller arguments attempt=%s: %s", spec.container_name, exc)
+            bt.logging.warning(f"CHSDK unavailable caller arguments attempt={spec.container_name}: {exc}")
             caller = None
         if caller is None:
             local = await self.run_local(cmd, spec, output, round_id, deadline, timeout, check)
@@ -208,8 +206,10 @@ class _Runner:
         deadlines = [d for d in (deadline, ctx.deadline if ctx else None) if d is not None]
         remote_deadline = min(deadlines, default=None)
         round_label = ctx.round_id if ctx else round_id
-        logger.info("CHSDK remote %s starting comparison round=%s miner=%s attempt=%s",
-                    caller.name, round_label, caller.miner, spec.container_name)
+        bt.logging.info(
+            f"CHSDK remote {caller.name} starting comparison round={round_label} "
+            f"miner={caller.miner} attempt={spec.container_name}"
+        )
         remote = asyncio.create_task(_chsdk_compare.run_remote(
             ctx, spec, caller, remote_deadline, _remote_keys, _record_remote_job,
         ))
@@ -245,10 +245,11 @@ class _Runner:
                               "indexed VCF columns and records agree")
             except (asyncio.CancelledError, Exception) as exc:
                 reason = str(exc) if isinstance(exc, _chsdk_compare.Unavailable) else type(exc).__name__
-            logger.info("%s comparison round=%s miner=%s attempt=%s local=%s local_seconds=%.3f "
-                        "remote=%s remote_seconds=%.3f result=%s reason=%s",
-                        caller.name, round_label, caller.miner, spec.container_name, local_status, local_elapsed,
-                        remote_status, remote_elapsed, outcome, reason)
+            bt.logging.info(
+                f"{caller.name} comparison round={round_label} miner={caller.miner} attempt={spec.container_name} "
+                f"local={local_status} local_seconds={local_elapsed:.3f} "
+                f"remote={remote_status} remote_seconds={remote_elapsed:.3f} result={outcome} reason={reason}"
+            )
 
     async def run_local(self, cmd, spec, output, round_id, deadline, timeout, check):
         name = spec.container_name
@@ -269,7 +270,7 @@ class _Runner:
                 result = await job.wait(timeout=_common._remaining(deadline))
             except LocalCleanupError as exc:
                 cleanup_confirmed = False
-                logger.warning("CHSDK cleanup pending for %s; retaining handle: %s", name, exc)
+                bt.logging.warning(f"CHSDK cleanup pending for {name}; retaining handle: {exc}")
                 if (isinstance(exc, LocalCleanupTimeoutError)
                         or (exc.result is not None and exc.result.status == LocalJobStatus.TIMED_OUT)):
                     raise output.timeout(cmd, timeout, exc.result) from exc
@@ -287,7 +288,7 @@ class _Runner:
         try:
             await job.stop(timeout=_common._remaining(deadline))
         except Exception as exc:  # cleanup must not mask the original failure
-            logger.warning("Could not reap CHSDK container %s: %s", name, exc)
+            bt.logging.warning(f"Could not reap CHSDK container {name}: {exc}")
             return False
         with _common._live_lock:
             if self.jobs.get(name) is job:
@@ -301,7 +302,7 @@ class _Runner:
             if job is not None:
                 job.request_stop()
         if job is not None and await self.stop(name, job, deadline):
-            logger.warning("Reaped orphaned CHSDK container %s", name)
+            bt.logging.warning(f"Reaped orphaned CHSDK container {name}")
 
     async def reap_all(self, deadline, generation=None):
         with _common._live_lock:
@@ -322,7 +323,7 @@ class _Runner:
         if cleanup:
             await asyncio.wait([cleanup], timeout=_common._remaining(deadline))
         if removed:
-            logger.warning("Reaped %d CHSDK container job(s)", removed)
+            bt.logging.warning(f"Reaped {removed} CHSDK container job(s)")
         return removed
 
 

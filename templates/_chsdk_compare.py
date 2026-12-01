@@ -5,7 +5,6 @@ After binding, mutable execution state belongs to the CHSDK runner's event loop.
 import asyncio
 import gzip
 import hashlib
-import logging
 import re
 import tempfile
 import time
@@ -14,6 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
+import bittensor as bt
 from compute_horde_sdk.v1 import (
     ComputeHordeClient, ComputeHordeJobSpec, ExecutorClass, HTTPInputVolume, HTTPOutputVolume,
 )
@@ -23,7 +23,6 @@ from utils.reference_inventory import MINER_DATA_FILES
 from . import _common
 from ._chsdk_storage import Store, StorageConfigurationError
 
-logger = logging.getLogger(__name__)
 _background = set()
 ROUND_CACHE_TTL_SECONDS = 2 * 60 * 60
 REFERENCE_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -99,7 +98,7 @@ class ComparisonRound:
                 self.built_index = bam.with_suffix(".bam.bai").is_file()
             except OSError as exc:
                 self.built_index = False
-                logger.warning("CHSDK could not verify built index round=%s: %s", self.round_id, exc)
+                bt.logging.warning(f"CHSDK could not verify built index round={self.round_id}: {exc}")
 
     def bind(self, generation, reference, region, remaining):
         self.generation = generation
@@ -201,7 +200,7 @@ async def delete_keys(store, keys, delay=0):
                 break
             except Exception as exc:
                 if attempt:
-                    logger.warning("CHSDK object cleanup failed key=%s: %s", key, exc, exc_info=True)
+                    bt.logging.warning(f"CHSDK object cleanup failed key={key}: {exc}", exc_info=True)
 
 
 async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
@@ -238,24 +237,25 @@ async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
     pending = set(files.values())
     terminal = False
     try:
-        logger.info("CHSDK remote %s submitting round=%s miner=%s attempt=%s validator=%s budget_seconds=%d",
-                    caller.name, ctx.round_id, miner, spec.container_name, target, remaining)
+        bt.logging.info(
+            f"CHSDK remote {caller.name} submitting round={ctx.round_id} miner={miner} "
+            f"attempt={spec.container_name} validator={target} budget_seconds={remaining}"
+        )
         job = await client.create_job(job_spec)
-        logger.info("CHSDK remote %s submitted attempt=%s job=%s", caller.name, spec.container_name, job.uuid)
+        bt.logging.info(f"CHSDK remote {caller.name} submitted attempt={spec.container_name} job={job.uuid}")
 
         def log_status(remote_job, entry):
-            logger.info("CHSDK remote %s job=%s status=%s", caller.name, remote_job.uuid, entry.status.value)
+            bt.logging.info(f"CHSDK remote {caller.name} job={remote_job.uuid} status={entry.status.value}")
 
         await job.wait(status_callback=log_status)
         terminal = True
         succeeded = job.status.is_successful()
         set_outcome("succeeded" if succeeded else "failed")
         if job.result is not None:
-            logger.info("CHSDK remote %s job=%s stdout=%r stderr=%r",
-                        caller.name, job.uuid, job.result.stdout, job.result.stderr)
+            bt.logging.info(f"CHSDK remote {caller.name} job={job.uuid} "
+                            f"stdout={job.result.stdout!r} stderr={job.result.stderr!r}")
         if not succeeded:
-            logger.warning("CHSDK remote %s job=%s status=%s error=%s",
-                           caller.name, job.uuid, job.status.value, job.error)
+            bt.logging.warning(f"CHSDK remote {caller.name} job={job.uuid} status={job.status.value} error={job.error}")
             raise Unavailable("remote job " + job.status.value)
         directory = tempfile.TemporaryDirectory(prefix="minos-chsdk-")
         error = None
@@ -263,10 +263,10 @@ async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
             try:
                 if await asyncio.to_thread(store.retrieve, key, directory, name, deadline):
                     pending.remove(key)
-                logger.info("CHSDK remote %s job=%s retrieved=%s", caller.name, job.uuid, name)
+                bt.logging.info(f"CHSDK remote {caller.name} job={job.uuid} retrieved={name}")
             except Exception as exc:
-                logger.warning("CHSDK remote %s job=%s retrieval failed for %s: %s", caller.name, job.uuid, name, exc,
-                               exc_info=True)
+                bt.logging.warning(f"CHSDK remote {caller.name} job={job.uuid} retrieval failed for {name}: {exc}",
+                                   exc_info=True)
                 error = f"retrieving {name} failed ({type(exc).__name__})"
         if error is not None:
             directory.cleanup()
@@ -290,7 +290,7 @@ async def _close_client(client):
     try:
         await asyncio.wait_for(client._client.aclose(), 3)
     except Exception as exc:
-        logger.warning("CHSDK client close failed: %s", exc, exc_info=True)
+        bt.logging.warning(f"CHSDK client close failed: {exc}", exc_info=True)
 
 
 async def run_remote(ctx, spec, caller, deadline, remote_keys, record_job):
@@ -311,8 +311,8 @@ async def run_remote(ctx, spec, caller, deadline, remote_keys, record_job):
     except (asyncio.CancelledError, Exception) as exc:
         result = None
         status = str(exc) if isinstance(exc, (Unavailable, StorageConfigurationError)) else type(exc).__name__
-        logger.info("CHSDK remote %s attempt=%s stopped: %s", caller.name, spec.container_name, status,
-                    exc_info=not isinstance(exc, (Unavailable, asyncio.CancelledError)))
+        bt.logging.info(f"CHSDK remote {caller.name} attempt={spec.container_name} stopped: {status}",
+                        exc_info=not isinstance(exc, (Unavailable, asyncio.CancelledError)))
     finally:
         if outcome is None:
             outcome = "timeout" if budget is not None and budget.expired() else "error"

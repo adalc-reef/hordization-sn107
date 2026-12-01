@@ -95,8 +95,7 @@ def command(name="minos-test", *args):
 
 @pytest.fixture
 def runtime(monkeypatch, caplog):
-    # Bittensor can raise existing loggers' levels during test collection.
-    caplog.set_level("WARNING", logger=_chsdk.__name__)
+    caplog.set_level("WARNING", logger="bittensor")
     monkeypatch.setenv("CONTAINER_RUNNER", "chsdk")
     token = _common._job_round.set(None)
     _common._open_round = None

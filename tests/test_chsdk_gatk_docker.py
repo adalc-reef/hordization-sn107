@@ -87,7 +87,7 @@ def test_pair_with_http_volumes(tmp_path, monkeypatch, caplog, endpoint, request
     monkeypatch.setenv("CHSDK_S3_BUCKET", "comparison")
     monkeypatch.setenv("CONTAINER_RUNNER", "chsdk")
     monkeypatch.setenv("AWS_ENDPOINT_URL_S3", endpoint)  # route boto3 only to moto
-    caplog.set_level("DEBUG", logger=_chsdk.__name__)
+    caplog.set_level("INFO", logger="bittensor")
     storage = boto3.client("s3", region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test")
     storage.create_bucket(Bucket="comparison")
     bam = tmp_path / "platform" / "source.bam"
