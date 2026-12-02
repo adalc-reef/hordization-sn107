@@ -27,6 +27,7 @@ from compute_horde_sdk.v1.local import (
 from . import _common, _chsdk_compare
 from ._chsdk_callers import primary_caller
 from ._chsdk_compare import ComparisonRound
+from ._chsdk_diagnostics import Mismatch
 
 DEFAULT_CHSDK_VALIDATOR_HOTKEY = "5Hjbf5s2Cb4xuYGLKUGVEkwQrMpSMYvnatJxVenMnjodtEKi"
 
@@ -230,6 +231,7 @@ class _Runner:
             remote_elapsed = 0.0
             outcome = "unavailable"
             reason = ""
+            diagnostics = None
             try:
                 result, remote_status, remote_elapsed = await remote
                 if remote_status != "ok":
@@ -238,18 +240,34 @@ class _Runner:
                     result[0].cleanup()
                     reason = "local caller failed"
                 else:
-                    comparison = asyncio.to_thread(_chsdk_compare.compare, *result,
+                    download, path, job = result
+                    comparison = asyncio.to_thread(_chsdk_compare.compare, download, path,
                                                    remote_deadline, caller.index_suffix)
-                    outcome = await asyncio.wait_for(comparison, _common._remaining(remote_deadline))
-                    reason = ("VCF columns or records differ" if outcome == "mismatch" else
-                              "indexed VCF columns and records agree")
+                    fingerprints = await asyncio.wait_for(comparison, _common._remaining(remote_deadline))
+                    if fingerprints is None:
+                        outcome, reason = "match", "indexed VCF columns and records agree"
+                    else:
+                        outcome, reason = "mismatch", "VCF columns or records differ"
+                        diagnostics = Mismatch(job, caller.name, round_label, caller.miner, spec.container_name)
             except (asyncio.CancelledError, Exception) as exc:
                 reason = str(exc) if isinstance(exc, _chsdk_compare.Unavailable) else type(exc).__name__
+            location = (f" job={job} diagnostic_dir={diagnostics.directory} report={diagnostics.report}"
+                        if diagnostics else "")
             bt.logging.info(
                 f"{caller.name} comparison round={round_label} miner={caller.miner} attempt={spec.container_name} "
                 f"local={local_status} local_seconds={local_elapsed:.3f} "
-                f"remote={remote_status} remote_seconds={remote_elapsed:.3f} result={outcome} reason={reason}"
+                f"remote={remote_status} remote_seconds={remote_elapsed:.3f} result={outcome} reason={reason}{location}"
             )
+            if diagnostics:
+                # The worker owns the download until copying and reporting finish.
+                # A blocked filesystem operation must never hold up local scoring.
+                work = asyncio.to_thread(diagnostics.collect, download, path, caller.index_suffix,
+                                         fingerprints, remote_deadline)
+                try:
+                    await asyncio.wait_for(asyncio.shield(work), _common._remaining(remote_deadline))
+                except (asyncio.CancelledError, Exception) as exc:
+                    bt.logging.info(f"CHSDK VCF diagnostic_error job={job} error={type(exc).__name__} "
+                                    f"preview_complete=false report_complete=false retained_so_far={diagnostics.retained}")
 
     async def run_local(self, cmd, spec, output, round_id, deadline, timeout, check):
         name = spec.container_name

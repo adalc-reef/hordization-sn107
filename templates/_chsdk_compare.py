@@ -10,6 +10,7 @@ import tempfile
 import time
 from itertools import groupby
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
@@ -200,7 +201,7 @@ async def delete_keys(store, keys, delay=0):
                 break
             except Exception as exc:
                 if attempt:
-                    bt.logging.warning(f"CHSDK object cleanup failed key={key}: {exc}", exc_info=True)
+                    bt.logging.warning(f"CHSDK object cleanup failed key={key}: {type(exc).__name__}")
 
 
 async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
@@ -251,11 +252,8 @@ async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
         terminal = True
         succeeded = job.status.is_successful()
         set_outcome("succeeded" if succeeded else "failed")
-        if job.result is not None:
-            bt.logging.info(f"CHSDK remote {caller.name} job={job.uuid} "
-                            f"stdout={job.result.stdout!r} stderr={job.result.stderr!r}")
         if not succeeded:
-            bt.logging.warning(f"CHSDK remote {caller.name} job={job.uuid} status={job.status.value} error={job.error}")
+            bt.logging.warning(f"CHSDK remote {caller.name} job={job.uuid} status={job.status.value}")
             raise Unavailable("remote job " + job.status.value)
         directory = tempfile.TemporaryDirectory(prefix="minos-chsdk-")
         error = None
@@ -265,13 +263,13 @@ async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
                     pending.remove(key)
                 bt.logging.info(f"CHSDK remote {caller.name} job={job.uuid} retrieved={name}")
             except Exception as exc:
-                bt.logging.warning(f"CHSDK remote {caller.name} job={job.uuid} retrieval failed for {name}: {exc}",
-                                   exc_info=True)
+                bt.logging.warning(f"CHSDK remote {caller.name} job={job.uuid} retrieval failed for {name}: "
+                                   f"{type(exc).__name__}")
                 error = f"retrieving {name} failed ({type(exc).__name__})"
         if error is not None:
             directory.cleanup()
             raise Unavailable(error)
-        return directory, output
+        return directory, output, str(job.uuid)
     finally:
         if pending:
             cleanup = background(delete_keys(store, tuple(pending)))
@@ -290,7 +288,7 @@ async def _close_client(client):
     try:
         await asyncio.wait_for(client._client.aclose(), 3)
     except Exception as exc:
-        bt.logging.warning(f"CHSDK client close failed: {exc}", exc_info=True)
+        bt.logging.warning(f"CHSDK client close failed: {type(exc).__name__}")
 
 
 async def run_remote(ctx, spec, caller, deadline, remote_keys, record_job):
@@ -311,13 +309,18 @@ async def run_remote(ctx, spec, caller, deadline, remote_keys, record_job):
     except (asyncio.CancelledError, Exception) as exc:
         result = None
         status = str(exc) if isinstance(exc, (Unavailable, StorageConfigurationError)) else type(exc).__name__
-        bt.logging.info(f"CHSDK remote {caller.name} attempt={spec.container_name} stopped: {status}",
-                        exc_info=not isinstance(exc, (Unavailable, asyncio.CancelledError)))
+        bt.logging.info(f"CHSDK remote {caller.name} attempt={spec.container_name} stopped: {status}")
     finally:
         if outcome is None:
             outcome = "timeout" if budget is not None and budget.expired() else "error"
         record_job(outcome)
     return result, status, time.monotonic() - started
+
+
+class Fingerprint(NamedTuple):
+    header: bytes
+    digest: bytes
+    count: int
 
 
 def fingerprint(path, deadline, index_suffix=".tbi"):
@@ -339,6 +342,7 @@ def fingerprint(path, deadline, index_suffix=".tbi"):
         digest.update(row.rstrip(b"\r\n") + b"\n")
 
     records, retrieved = hashlib.sha256(), hashlib.sha256()
+    count = 0
     contigs = set()
     with gzip.open(path, "rb") as stream, pysam.TabixFile(str(path), index=str(path) + index_suffix) as indexed:
         for header in stream:
@@ -354,17 +358,25 @@ def fingerprint(path, deadline, index_suffix=".tbi"):
             contigs.add(chrom)
             for row in rows:
                 update(records, row)
+                count += 1
             for row in indexed.fetch(chrom, start, start + width):
                 # A deletion starting in the previous bin may overlap this one.
                 if int(row.split("\t", 2)[1]) > start:
                     update(retrieved, row.encode())
         if contigs != set(indexed.contigs) or retrieved.digest() != records.digest():
             raise Unavailable("index disagrees with VCF")
-    return header.rstrip(b"\r\n"), records.digest()
+    return Fingerprint(header.rstrip(b"\r\n"), records.digest(), count)
 
 
 def compare(directory, output, deadline, index_suffix=".tbi"):
-    with directory:
+    """Release the download here unless a verified mismatch needs it for diagnostics."""
+    mismatch = False
+    try:
         local = fingerprint(output, deadline, index_suffix)
         remote = fingerprint(Path(directory.name) / output.name, deadline, index_suffix)
-        return "match" if local == remote else "mismatch"
+        mismatch = (local.header, local.digest) != (remote.header, remote.digest)
+        if mismatch:
+            return local, remote
+    finally:
+        if not mismatch:
+            directory.cleanup()

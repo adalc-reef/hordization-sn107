@@ -2,9 +2,13 @@
 import asyncio
 import gzip
 import io
+import json
 import logging
+import shutil
+import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +20,7 @@ import pysam
 from compute_horde_sdk.v1 import ComputeHordeJobStatus
 from compute_horde_sdk.v1.local import LocalJobCancelledError
 from templates import _chsdk, _chsdk_compare as comparison, _common, bcftools, deepvariant
+from templates import _chsdk_diagnostics as diagnostics
 from templates._chsdk_storage import Store
 from tests.test_chsdk import Engine, runtime
 from tests.test_chsdk_gatk_docker import inputs
@@ -31,13 +36,26 @@ def remote_counts():
     }
 
 
-def vcf(path, gt="0/1", sample="sample", header="local", contig="chr20", position=10, csi=False):
+def vcf(path, gt="0/1", sample="sample", header="local", contig="chr20", position=10, csi=False, rows=None):
     text = path.with_suffix("")
+    if rows is None:
+        rows = [f"{contig}\t{position}\t.\tA\tC\t60\tPASS\t.\tGT\t{gt}"]
     text.write_text(f"##fileformat=VCFv4.2\n##source={header}\n"
                     "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + sample + "\n"
-                    + f"{contig}\t{position}\t.\tA\tC\t60\tPASS\t.\tGT\t{gt}\n")
+                    + "".join(record + "\n" for record in rows))
     pysam.tabix_compress(str(text), str(path), force=True)
     pysam.tabix_index(str(path), preset="vcf", force=True, csi=csi)
+
+
+@pytest.fixture(autouse=True)
+def mismatch_root(tmp_path, monkeypatch):
+    root = tmp_path / "minos-chsdk-mismatches"
+    monkeypatch.setattr(diagnostics, "ROOT", root)
+    return root
+
+
+def report_events(directory):
+    return [json.loads(line) for line in (directory / "report.jsonl").read_text().splitlines()]
 
 
 @pytest.mark.parametrize("source", ["primary", "backup", "built"])
@@ -250,10 +268,13 @@ def test_downloaded_index_and_local_outcomes(pair, runtime, caplog):
     info = [message for name, level, message in caplog.record_tuples
             if name == "bittensor" and level == logging.INFO]
     for event in ("starting comparison round=round", "submitting round=round", "submitted attempt=",
-                  "job=test-job-1 status=completed", "stdout='worker output' stderr=''",
+                  "job=test-job-1 status=completed",
                   "job=test-job-1 retrieved=miner_full_hotkey.vcf.gz.tbi"):
         assert any(event in message for message in info), event
     assert "result=mismatch" in caplog.text
+    directory, = diagnostics.ROOT.iterdir()
+    assert f"job=test-job-1 diagnostic_dir={directory} report={directory}/report.jsonl" in caplog.text
+    assert "worker output" not in caplog.text and "Signature=secret" not in caplog.text
     index = state.specs[-1].input_volumes["/volume/data/round.bam.bai"]
     assert index.url == ctx.urls["round.bam.bai"]
     assert index.cache_key == f"output/scoring/{safe_round_dir_name(ctx.round_id)}/round.bam.bai"
@@ -395,6 +416,7 @@ def test_partial_retrieval_and_cleanup_retry(pair, caplog, monkeypatch):
     _chsdk.finish_round(ctx)
     assert transient and not store.objects
     assert "result=unavailable reason=retrieving miner_full_hotkey.vcf.gz.tbi failed (OSError)" in caplog.text
+    assert "secret marker" not in caplog.text
 
 
 def test_other_invocations_never_enter_comparison(pair, runtime, monkeypatch):
@@ -449,7 +471,7 @@ def test_delayed_watchdog_preserves_new_generation(pair):
 @pytest.mark.parametrize("module,suffix", [(bcftools, ".csi"), (deepvariant, ".tbi")])
 @pytest.mark.parametrize("scenario", ["match", "mismatch", "invalid local index", "invalid remote index",
                                       "remote failure", "remote timeout", "local failure"])
-def test_primary_caller_outcomes(pair, runtime, caplog, module, suffix, scenario):
+def test_primary_caller_outcomes(pair, runtime, caplog, tmp_path, module, suffix, scenario):
     ctx, store, state, _ = pair
     ctx.reference.with_suffix(".dict").unlink()  # GATK-only sidecar
     ctx.built_index = False
@@ -482,6 +504,22 @@ def test_primary_caller_outcomes(pair, runtime, caplog, module, suffix, scenario
     assert (summary.name, summary.levelno) == ("bittensor", logging.INFO)
     assert f"{caller} comparison round=round miner=test_key attempt=" in summary.getMessage()
     assert f"result={outcome} reason=" in summary.getMessage()
+    if outcome == "mismatch":
+        directory, = diagnostics.ROOT.iterdir()
+        assert f"job=test-job-1 diagnostic_dir={directory} report={directory}/report.jsonl" in summary.getMessage()
+        assert directory.stat().st_mode & 0o777 == 0o700
+        expected = {}
+        for side, source in [("local", output.parent), ("remote", tmp_path / "remote")]:
+            for name in (output.name, output.name + suffix):
+                expected[f"{side}/{name}"] = (source / name).read_bytes()
+        _chsdk.finish_round(ctx)
+        shutil.rmtree(output.parent)
+        shutil.rmtree(tmp_path / "remote")
+        assert not store.objects
+        assert {k: (directory / k).read_bytes() for k in expected} == expected
+        assert sorted(report_events(directory)[-1]["retained"]) == sorted(expected)
+    else:
+        assert not diagnostics.ROOT.exists()
     spec, = state.specs
     assert spec.executor_class.value == "always_on.cpu.4c.8gb"
     assert set(spec.input_volumes) == {"/volume/data/round.bam", "/volume/data/round.bam.bai",
@@ -553,3 +591,155 @@ def test_records_at_same_position_compared_in_order(tmp_path, index):
         path = pysam.tabix_index(str(plain), preset="vcf", csi=index == ".csi")
         fingerprints.append(comparison.fingerprint(Path(path), time.monotonic() + 5, index))
     assert fingerprints[0] != fingerprints[1]
+
+
+def row(pos, alt="C", sample="0/1:60:60,0,90", qual="60", chrom="chr20"):
+    return f"{chrom}\t{pos}\t.\tA\t{alt}\t{qual}\tPASS\t.\tGT:GQ:PL\t{sample}"
+
+
+def diagnose(tmp_path, local_rows, remote_rows, remote_sample="sample"):
+    path = tmp_path / "miner_synthetic.vcf.gz"
+    download = tempfile.TemporaryDirectory(dir=tmp_path)
+    vcf(path, rows=local_rows)
+    vcf(Path(download.name) / path.name, rows=remote_rows, sample=remote_sample)
+    deadline = time.monotonic() + 10
+    fingerprints = comparison.compare(download, path, deadline)
+    assert fingerprints is not None
+    mismatch = diagnostics.Mismatch("synthetic-job", "DeepVariant", "round", "synthetic", "attempt")
+    mismatch.collect(download, path, ".tbi", fingerprints, deadline)
+    assert not Path(download.name).exists()
+    return report_events(mismatch.directory)
+
+
+def test_header_only_mismatch(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="bittensor")
+    events = diagnose(tmp_path, [row(10)], [row(10)], remote_sample="other")
+    summary, end = events
+    assert summary["local_header"].endswith("\tsample")
+    assert summary["remote_header"].endswith("\tother")
+    assert summary["local_records"] == summary["remote_records"] == 1
+    assert summary["local_sha256"] == summary["remote_sha256"]
+    assert end["report_complete"] and end["preview_complete"] and end["differences"] == 0
+    assert "remote_header" in caplog.text and summary["local_sha256"] in caplog.text
+
+
+def test_exact_field_values_and_bounded_log(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="bittensor")
+    long_pl = ",".join(["255"] * 100)
+    events = diagnose(tmp_path, [row(i) for i in range(1, 7)],
+                      [row(i, sample=f"1/1:60.0:{long_pl}", qual="60.00") for i in range(1, 7)])
+    summary, *changes, end = events
+    assert summary["local_sha256"] != summary["remote_sha256"]
+    assert [(d["field"], d["local"], d["remote"]) for d in changes[:4]] == [
+        ("QUAL", "60", "60.00"), ("sample.GT", "0/1", "1/1"), ("sample.GQ", "60", "60.0"),
+        ("sample.PL", "60,0,90", long_pl)]
+    assert len(changes) == end["differences"] == 24
+    assert changes[-1]["locus"] == "chr20:6"
+    assert end["report_complete"] and not end["preview_complete"]
+    assert caplog.text.count("CHSDK VCF difference job=") == 10
+    assert long_pl not in caplog.text and '"preview_complete": false' in caplog.text
+
+
+def test_indels_duplicates_and_order(tmp_path):
+    a, b = row(10), row(10, "G")
+    shared = [row(11), row(20)]
+    summary, *changes, end = diagnose(tmp_path, [a, a, b, *shared, row(25), row(30)],
+                                      [b, a, *shared, row(26), row(30)])
+    assert summary["local_records"] == 7 and summary["remote_records"] == 6
+    assert [(d["locus"], d["kind"]) for d in changes] == [
+        ("chr20:10", "local_only"), ("chr20:10", "order"),
+        ("chr20:25", "local_only"), ("chr20:26", "remote_only")]
+    assert changes[0]["local"] == a and changes[1]["record"] == b
+    assert changes[1]["local"] == 3 and changes[1]["remote"] == 1
+    assert changes[2]["local"] == row(25) and changes[3]["remote"] == row(26)
+    assert end["report_complete"] and end["preview_complete"]
+
+
+def test_contig_order_only(tmp_path):
+    a, b = row(1, chrom="chr2"), row(1, chrom="chr10")
+    _, change, end = diagnose(tmp_path, [a, b], [b, a])
+    assert change == dict(event="difference", locus="chr10", kind="contig_order", local=2, remote=1)
+    assert end["report_complete"] and end["differences"] == 1
+
+
+def test_concurrent_mismatches_with_same_identifiers(tmp_path, mismatch_root):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = []
+        for pos in [10, 20]:
+            source = tmp_path / str(pos)
+            source.mkdir()
+            attempts.append(pool.submit(diagnose, source, [], [row(pos)]))
+        for pos, attempt in zip([10, 20], attempts):
+            summary, change, end = attempt.result()
+            assert summary["local_records"] == 0 and summary["remote_records"] == 1
+            assert change["kind"] == "remote_only" and change["remote"] == row(pos)
+            assert end["report_complete"]
+    directories = list(mismatch_root.glob("synthetic-job-*"))
+    assert len(directories) == 2
+    for path in directories:
+        with gzip.open(path / "remote/miner_synthetic.vcf.gz", "rt") as vcf_stream:
+            assert vcf_stream.readlines()[-1].rstrip() == report_events(path)[1]["remote"]
+
+
+def test_copy_failure_preserves_mismatch_and_other_files(pair, caplog, monkeypatch):
+    _, _, state, call = pair
+    state.genotype = "1/1"
+    copyfile = shutil.copyfile
+
+    def copy(src, dest):
+        if dest.parent.name == "local" and src.name.endswith(".tbi"):
+            dest.write_bytes(b"partial")
+            raise OSError("private exception text")
+        return copyfile(src, dest)
+    monkeypatch.setattr(shutil, "copyfile", copy)
+    assert call().result(2).returncode == 0
+    directory, = diagnostics.ROOT.iterdir()
+    events = report_events(directory)
+    expected = ["local/miner_full_hotkey.vcf.gz", "remote/miner_full_hotkey.vcf.gz",
+                "remote/miner_full_hotkey.vcf.gz.tbi"]
+    assert events[-1]["retained"] == expected
+    assert all((directory / f).is_file() for f in expected)
+    assert [p.name for p in (directory / "local").iterdir()] == ["miner_full_hotkey.vcf.gz"]
+    assert any(e.get("operation") == "copy local/miner_full_hotkey.vcf.gz.tbi" for e in events)
+    assert "result=mismatch" in caplog.text and "result=unavailable" not in caplog.text
+    assert "private exception text" not in caplog.text
+
+
+def test_report_timeout_preserves_mismatch_and_deadline(pair, caplog, monkeypatch):
+    ctx, _, state, call = pair
+    state.genotype = "1/1"
+    ctx.deadline = time.monotonic() + 3.8
+    started, release = threading.Event(), threading.Event()
+
+    def blocked(*args):
+        started.set()
+        assert release.wait(8)
+        raise TimeoutError()
+
+    monkeypatch.setattr(diagnostics, "_differences", blocked)
+    future = call(timeout=15)
+    try:
+        assert started.wait(2)
+        assert future.result(5).returncode == 0
+        assert time.monotonic() < ctx.deadline + 1
+        assert "result=mismatch" in caplog.text and "result=unavailable" not in caplog.text
+        assert "error=TimeoutError preview_complete=false report_complete=false" in caplog.text
+    finally:
+        release.set()
+
+
+def test_report_failure_marks_partial_evidence(pair, caplog, monkeypatch):
+    _, _, state, call = pair
+    state.genotype = "1/1"
+
+    def broken(*args):
+        yield dict(locus="chr20:10", kind="field", field="sample.GT", local="0/1", remote="1/1")
+        raise OSError("private exception text")
+    monkeypatch.setattr(diagnostics, "_differences", broken)
+    assert call().result(2).returncode == 0
+    directory, = diagnostics.ROOT.iterdir()
+    _, change, error, end = report_events(directory)
+    assert change["field"] == "sample.GT" and error["error"] == "OSError"
+    assert len(end["retained"]) == 4 and not end["report_complete"] and not end["preview_complete"]
+    assert "result=mismatch" in caplog.text and "result=unavailable" not in caplog.text
+    assert '"report_complete": false' in caplog.text and "private exception text" not in caplog.text

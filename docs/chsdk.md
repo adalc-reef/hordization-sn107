@@ -81,6 +81,46 @@ The check compares the VCF column header and all decompressed record lines in or
 It also streams each VCF through its own tabix index and verifies that indexed
 retrieval reproduces the sequential read.
 
+## Inspecting a mismatch
+
+Search the validator's PM2 log for `job=<CH job UUID>`. The comparison
+line with `result=mismatch` gives the caller, round, miner, attempt,
+`diagnostic_dir` and absolute `report` path. To find the files directly
+on the validator host, run the following as the validator user.
+
+```bash
+job='<CH job UUID>'
+find /tmp/minos-chsdk-mismatches -mindepth 1 -maxdepth 1 -type d -name "$job-*"
+```
+
+Each private attempt directory has this layout for GATK and DeepVariant.
+BCFtools retains `miner_<miner>.vcf.gz.csi` alongside each VCF.
+
+```text
+/tmp/minos-chsdk-mismatches/<CH job UUID>-<unique suffix>/
+├── report.jsonl
+├── local/
+│   ├── miner_<miner>.vcf.gz
+│   └── miner_<miner>.vcf.gz.tbi
+└── remote/
+    ├── miner_<miner>.vcf.gz
+    └── miner_<miner>.vcf.gz.tbi
+```
+
+The files are byte-for-byte copies taken before download cleanup. They
+survive round cleanup and remain subject to the host's `/tmp` retention.
+The `summary` in the log and report gives both record counts, ordered-record
+SHA-256 fingerprints and, when different, both column headers. The log shows
+up to ten differences with string values limited to 160 characters. The
+JSON Lines report streams full values. Record order entries give one-based
+positions within the locus, and contig order entries give contig ranks.
+
+The `end` entry lists the files successfully retained. `preview_complete`
+is false when the log omits differences or shortens a value. A false
+`report_complete` or missing `end` entry means the report is incomplete.
+Look for `diagnostic_error` under the same job UUID for a copy, report or
+deadline failure. The mismatch verdict stands and local scoring continues.
+
 ## Prometheus metrics
 
 Set `CHSDK_METRICS_PORT=9111` in the validator environment and restart the
