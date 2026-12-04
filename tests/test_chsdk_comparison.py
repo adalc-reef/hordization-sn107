@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -152,7 +153,7 @@ def pair(runtime, tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(comparison, "Store", lambda: store)
     monkeypatch.setattr(_chsdk, "_remote_keys", lambda: ("signer", "target"))
     state = SimpleNamespace(specs=[], status=ComputeHordeJobStatus.COMPLETED, genotype="0/1",
-                            submitted=threading.Event(), stalled=None, bad_index=False)
+                            submitted=threading.Event(), stalled=None, bad_index=False, rows=None)
     outdir = tmp_path / "remote"
     outdir.mkdir()
 
@@ -176,7 +177,8 @@ def pair(runtime, tmp_path, monkeypatch, caplog):
                 key = vol.url.removeprefix("https://storage.test/")
                 path = outdir / Path(dest).name
                 if dest.endswith(".vcf.gz"):
-                    vcf(path, gt=state.genotype, header="remote", csi=dest + ".csi" in spec.output_volumes)
+                    vcf(path, gt=state.genotype, header="remote", csi=dest + ".csi" in spec.output_volumes,
+                        rows=state.rows)
                     store.objects[key] = path.read_bytes()
                 else:
                     store.objects[key] = b"invalid" if state.bad_index else path.read_bytes()
@@ -249,7 +251,7 @@ def test_concurrent_index_retries_and_per_file_deletion(pair, caplog, monkeypatc
         assert store.events.index(("delete", vcf_key)) < store.events.index(("get", index_key))
         keys.extend([vcf_key, index_key])
     assert len(set(keys)) == 6
-    assert caplog.text.count("result=match") == 3
+    assert caplog.text.count("vcf_comparison=match") == 3
     assert list(store.objects) == [ctx.index_key]
     assert store.events.count(("upload", ctx.index_key)) == 1
     _chsdk.finish_round(ctx)
@@ -271,7 +273,7 @@ def test_downloaded_index_and_local_outcomes(pair, runtime, caplog):
                   "job=test-job-1 status=completed",
                   "job=test-job-1 retrieved=miner_full_hotkey.vcf.gz.tbi"):
         assert any(event in message for message in info), event
-    assert "result=mismatch" in caplog.text
+    assert "vcf_comparison=mismatch" in caplog.text
     directory, = diagnostics.ROOT.iterdir()
     assert f"job=test-job-1 diagnostic_dir={directory} report={directory}/report.jsonl" in caplog.text
     assert "worker output" not in caplog.text and "Signature=secret" not in caplog.text
@@ -284,7 +286,7 @@ def test_downloaded_index_and_local_outcomes(pair, runtime, caplog):
     assert call().result(2).returncode == 0
     assert any("stopped: remote job rejected" in message for name, level, message in caplog.record_tuples
                if name == "bittensor" and level == logging.INFO)
-    assert "result=unavailable reason=remote job rejected" in caplog.text
+    assert "vcf_comparison=unavailable reason=remote job rejected" in caplog.text
     state.status = ComputeHordeJobStatus.COMPLETED
     runtime[1].append(Engine(returncode=23))
     assert call().result(2).returncode == 23
@@ -376,7 +378,7 @@ def test_legacy_and_unknown_bam_sources(pair, caplog):
     ctx.record_source(ctx.bam, None)
     assert call().result(2).returncode == 0
     assert not state.specs
-    assert caplog.text.count("result=unavailable") == 2
+    assert caplog.text.count("vcf_comparison=unavailable") == 2
 
 
 @pytest.mark.parametrize("index", [".tbi", ".csi"])
@@ -415,7 +417,7 @@ def test_partial_retrieval_and_cleanup_retry(pair, caplog, monkeypatch):
     assert call().result(2).returncode == 0
     _chsdk.finish_round(ctx)
     assert transient and not store.objects
-    assert "result=unavailable reason=retrieving miner_full_hotkey.vcf.gz.tbi failed (OSError)" in caplog.text
+    assert "vcf_comparison=unavailable reason=retrieving miner_full_hotkey.vcf.gz.tbi failed (OSError)" in caplog.text
     assert "secret marker" not in caplog.text
 
 
@@ -500,10 +502,10 @@ def test_primary_caller_outcomes(pair, runtime, caplog, tmp_path, module, suffix
     assert result["success"] == (scenario != "local failure")
     outcome = scenario if scenario in ("match", "mismatch") else "unavailable"
     caller = "BCFtools" if module is bcftools else "DeepVariant"
-    summary, = [record for record in caplog.records if "result=" in record.getMessage()]
+    summary, = [record for record in caplog.records if "vcf_comparison=" in record.getMessage()]
     assert (summary.name, summary.levelno) == ("bittensor", logging.INFO)
-    assert f"{caller} comparison round=round miner=test_key attempt=" in summary.getMessage()
-    assert f"result={outcome} reason=" in summary.getMessage()
+    assert f"{caller} VCF comparison round=round miner=test_key attempt=" in summary.getMessage()
+    assert f"vcf_comparison={outcome} reason=" in summary.getMessage()
     if outcome == "mismatch":
         directory, = diagnostics.ROOT.iterdir()
         assert f"job=test-job-1 diagnostic_dir={directory} report={directory}/report.jsonl" in summary.getMessage()
@@ -701,7 +703,7 @@ def test_copy_failure_preserves_mismatch_and_other_files(pair, caplog, monkeypat
     assert all((directory / f).is_file() for f in expected)
     assert [p.name for p in (directory / "local").iterdir()] == ["miner_full_hotkey.vcf.gz"]
     assert any(e.get("operation") == "copy local/miner_full_hotkey.vcf.gz.tbi" for e in events)
-    assert "result=mismatch" in caplog.text and "result=unavailable" not in caplog.text
+    assert "vcf_comparison=mismatch" in caplog.text and "vcf_comparison=unavailable" not in caplog.text
     assert "private exception text" not in caplog.text
 
 
@@ -722,7 +724,7 @@ def test_report_timeout_preserves_mismatch_and_deadline(pair, caplog, monkeypatc
         assert started.wait(2)
         assert future.result(5).returncode == 0
         assert time.monotonic() < ctx.deadline + 1
-        assert "result=mismatch" in caplog.text and "result=unavailable" not in caplog.text
+        assert "vcf_comparison=mismatch" in caplog.text and "vcf_comparison=unavailable" not in caplog.text
         assert "error=TimeoutError preview_complete=false report_complete=false" in caplog.text
     finally:
         release.set()
@@ -741,5 +743,133 @@ def test_report_failure_marks_partial_evidence(pair, caplog, monkeypatch):
     _, change, error, end = report_events(directory)
     assert change["field"] == "sample.GT" and error["error"] == "OSError"
     assert len(end["retained"]) == 4 and not end["report_complete"] and not end["preview_complete"]
-    assert "result=mismatch" in caplog.text and "result=unavailable" not in caplog.text
+    assert "vcf_comparison=mismatch" in caplog.text and "vcf_comparison=unavailable" not in caplog.text
     assert '"report_complete": false' in caplog.text and "private exception text" not in caplog.text
+
+@pytest.mark.parametrize("version,scenario,expected", [
+    ("v2", "confidence", "match"), ("v1", "confidence", "match"),
+    ("v2", "different genotype", "mismatch"), ("v2", "remote scoring error", "unavailable"),
+    ("v2", "local scoring error", "unavailable"), ("v2", "capacity", "unavailable"),
+    ("v2", "report failure", "match"), ("v2", "invalid index", "match"),
+    ("v2", "missing index", "match"),
+])
+def test_validator_compares_ranked_scores(pair, tmp_path, caplog, monkeypatch, version, scenario, expected):
+    from neurons.validator import Validator
+    from tests.test_scoring_chain import HEADER, _row
+
+    ctx, store, state, _ = pair
+    work = ctx.bam.parent
+    query = work / "miner_test_key.vcf.gz"
+    vcf(query, rows=[row(10)])
+    genotype = "1/1" if scenario == "different genotype" else "0/1"
+    state.rows = [row(10, sample=f"{genotype}:58:58,0,85", qual="58")]
+    if scenario == "capacity":
+        state.status = ComputeHordeJobStatus.REJECTED
+    if scenario == "report failure":
+        monkeypatch.setattr(diagnostics, "_differences", Mock(side_effect=OSError()))
+    if scenario == "invalid index":
+        state.bad_index = True
+    if scenario == "missing index":
+        retrieve = store.retrieve
+
+        def missing_index(key, directory, name, deadline):
+            if name.endswith(".tbi"):
+                raise FileNotFoundError(name)
+            return retrieve(key, directory, name, deadline)
+
+        monkeypatch.setattr(store, "retrieve", missing_index)
+
+    truth = work / "truth.vcf.gz"
+    vcf(truth)
+    mutations = work / "mutations.vcf.gz"
+    vcf(mutations)
+    sdf, bed = tmp_path / "ref.sdf", tmp_path / "confident.bed"
+    sdf.mkdir()
+    bed.touch()
+    inputs = dict(truth_vcf=str(truth), mutations_vcf=str(mutations), region=ctx.region,
+                  reference_fasta=str(ctx.reference), reference_sdf=str(sdf), confident_bed=str(bed))
+
+    def happy(query_vcf, **kwargs):
+        assert kwargs == inputs
+        path = Path(query_vcf)
+        if path != query and scenario == "remote scoring error":
+            raise RuntimeError("hap.py failed")
+        if path == query and scenario == "local scoring error":
+            return None
+        with gzip.open(path, "rt") as stream:
+            record, = (line.split() for line in stream if not line.startswith("#"))
+        gt = record[-1].split(":")[0]
+        decision = "TP" if gt == "0/1" else "FN"
+        annotated = path.parent / f"happy_{path.stem}.vcf.gz"
+        plain = annotated.with_suffix("")
+        plain.write_text(HEADER + _row(10, "A", "C", decision, decision, qgt=gt))
+        pysam.tabix_compress(str(plain), str(annotated), force=True)
+        # hap.py uses the same prefix on both sides.
+        (path.parent / f"happy_{path.stem}.summary.csv").write_text(str(path))
+        return dict(f1_snp=float(decision == "TP"), truth_total_snp=1, fp_per_target=0.0)
+
+    validator = object.__new__(Validator)
+    validator._round_pinned_version = (ctx.round_id, version)
+    validator._scoring_cfg = dict(threads_per_job=1, mem_per_job_gb=8)
+    validator.happy_scorer = SimpleNamespace(score_vcf=Mock(side_effect=happy))
+    validator.wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="validator"))
+    validator.platform_client = SimpleNamespace(upload_file_to_s3=AsyncMock(return_value=True))
+    validator.platform_client.submit_score = AsyncMock(return_value={"accepted": True})
+    validator.score_tracker = SimpleNamespace(update=Mock(side_effect=lambda miner, score: score))
+    submitted = []
+    asyncio.run(validator._score_single_miner(
+        ctx.round_id, dict(miner_hotkey="test_key", tool_name="deepvariant"), {}, work,
+        ctx.bam, ctx.reference, sdf, bed, truth, ctx.region, submitted, {}, mutations,
+    ))
+
+    summary, = [rec.message for rec in caplog.records if "score_comparison=" in rec.message]
+    debug = "unavailable" if scenario in ("capacity", "invalid index", "missing index") else "mismatch"
+    assert f"score_comparison={expected} vcf_comparison={debug} result={expected}" in summary
+    assert "DeepVariant comparison round=round miner=test_key attempt=minos-" in summary
+    assert f"job=test-job-1 scoring_version={version}" in summary
+    paths = [Path(c.kwargs["query_vcf"]) for c in validator.happy_scorer.score_vcf.call_args_list]
+    assert paths[0] == query
+    if scenario == "capacity":
+        assert paths == [query]
+        assert "remote_score=None difference=None" in summary and "remote job rejected" in summary
+    else:
+        assert len(paths) == 2 and paths[1].parent != work and paths[1].name == query.name
+        assert not paths[1].parent.exists()
+    if scenario == "local scoring error":
+        assert submitted == []
+        validator.platform_client.submit_score.assert_not_awaited()
+        validator.score_tracker.update.assert_not_called()
+        assert "local_score=None remote_score=1.0 difference=None" in summary
+    else:
+        validator.platform_client.submit_score.assert_awaited_once()
+        kwargs = validator.platform_client.submit_score.await_args.kwargs
+        local = kwargs["additional_metrics"]["combined_final"]
+        assert kwargs["scoring_version"] == version
+        assert submitted == ["test_key"]
+        validator.score_tracker.update.assert_called_once_with("test_key", local)
+        assert f"local_score={local} " in summary
+        assert (work / f"happy_{query.stem}.summary.csv").read_text() == str(query)
+        uploads = validator.platform_client.upload_file_to_s3.await_args_list
+        assert [Path(c.args[0]) for c in uploads] == [query, work / f"happy_{query.stem}.vcf.gz"]
+        if expected == "match":
+            assert f"remote_score={local} difference=0.0" in summary
+        elif expected == "mismatch":
+            assert f"remote_score=0.3 difference={0.3 - local}" in summary
+    if scenario == "remote scoring error":
+        assert "remote_score=None difference=None" in summary and "RuntimeError" in summary
+    if scenario == "confidence":
+        directory, = diagnostics.ROOT.iterdir()
+        assert f"report={directory}/report.jsonl" in summary
+        events = report_events(directory)
+        assert {e["field"] for e in events if e["event"] == "difference"} == {"QUAL", "sample.GQ", "sample.PL"}
+        assert len(events[-1]["retained"]) == 4
+
+
+@pytest.mark.parametrize("local,remote,expected", [
+    (0.5, 0.5000000009, "match"), (0.5, 0.5000000011, "mismatch"),
+    (0.0, 0.0, "match"), (0.0, 1e-12, "mismatch"),
+])
+def test_score_comparison_ranking_precision(local, remote, expected):
+    from templates._chsdk_scoring import ranking_scores_match
+
+    assert ranking_scores_match(local, remote) == (expected == "match")

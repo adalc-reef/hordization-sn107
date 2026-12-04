@@ -1300,6 +1300,8 @@ class Validator:
 
         print(f"\n   --- Miner {miner_hotkey[:16]}... ({tool_name}) ---", flush=True)
 
+        runner = _chsdk_runner()
+        comparison = runner.start_score_comparison(round_id, miner_hotkey) if runner else None
         try:
             # Run variant calling with miner's config
             # Use full hotkey to avoid collisions between similar hotkeys
@@ -1472,6 +1474,8 @@ class Validator:
                 print("   Invalid zero-input score; no local score recorded", flush=True)
                 return
 
+            if comparison:
+                comparison.local_score, comparison.scoring_version = combined_final, scoring_version
             score_result = await self._submit_miner_score(
                 round_id, miner_hotkey, metrics, scoring_elapsed,
                 advanced_score=advanced_score,
@@ -1524,6 +1528,10 @@ class Validator:
             bt.logging.warning(
                 f"Miner {miner_hotkey[:16]}: exception produced no valid local score; leaving for backfill"
             )
+        finally:
+            if comparison:
+                await comparison.finish(self, truth_vcf_path, ref_path, ref_sdf_path, truth_bed_path, region,
+                                        mutations_vcf_path, _valid_round_score, _is_zero_input_advanced_fingerprint)
 
     async def _finalize_round_scores(
         self,

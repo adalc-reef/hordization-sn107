@@ -20,9 +20,13 @@ The worker gets time-limited URLs for integration-owned objects.
 
 GATK HaplotypeCaller, DeepVariant and the BCFtools mpileup/call/norm pipeline
 run concurrently through local Docker and Compute Horde using their original
-caller images. The comparison logs each execution status, elapsed time and
-outcome. Minos passes the local candidate to hap.py once and preserves the
-local runner's result or exception. FreeBayes, helper jobs and hap.py run locally.
+caller images. The comparison logs each execution status and elapsed time.
+The validator scores the local VCF once. It scores the downloaded VCF in a private working
+directory with the same hap.py inputs and the scoring version selected for
+the round. Only the local score and its artifacts go to the platform and only
+the local score enters ranking. The CHSDK adapter calls Minos’s existing v1
+and v2 scorer functions. A new scoring version needs an entry in the adapter
+before it can produce a comparison. FreeBayes, helper jobs and hap.py run locally.
 
 Each worker receives the round BAM and BAI and the chromosome FASTA and FAI
 as separate files. GATK also receives its dictionary. The BAM and downloaded
@@ -77,16 +81,26 @@ after the signed PUT expiry and upload window. These cleanups run in memory.
 An S3 lifecycle expiration on the integration prefix can cover validator
 process loss or persistent deletion failures.
 
-The check compares the VCF column header and all decompressed record lines in order.
-It also streams each VCF through its own tabix index and verifies that indexed
-retrieval reproduces the sequential read.
+The score comparison record includes the caller, round, miner, attempt, CH job
+UUID when known, scoring version, both full-precision `combined_final` scores,
+and `difference` (remote minus local). `score_comparison=match` means the scores
+tie at local ranking precision. ScoreTracker uses an inclusive absolute tolerance
+of 1e-9 for positive scores and excludes zero from ranking. A valid zero therefore
+matches only another zero. `score_comparison=mismatch` means both scores were
+measured and differ at that precision. The existing `result` field carries this
+score verdict. A missing score produces `score_comparison=unavailable` and a
+reason, including for rejected remote jobs.
+
+The separate `vcf_comparison` checks the VCF column header and all decompressed
+record lines in order. It also streams each VCF through its own tabix index and
+verifies that indexed retrieval reproduces the sequential read.
 
 ## Inspecting a mismatch
 
-Search the validator's PM2 log for `job=<CH job UUID>`. The comparison
-line with `result=mismatch` gives the caller, round, miner, attempt,
-`diagnostic_dir` and absolute `report` path. To find the files directly
-on the validator host, run the following as the validator user.
+Search the validator's PM2 log for `job=<CH job UUID>`. When the VCFs differ,
+the score comparison record includes the absolute `report` path. The VCF detail
+line also gives the `diagnostic_dir`. To find the files directly on the validator
+host, run the following as the validator user.
 
 ```bash
 job='<CH job UUID>'
@@ -119,7 +133,9 @@ The `end` entry lists the files successfully retained. `preview_complete`
 is false when the log omits differences or shortens a value. A false
 `report_complete` or missing `end` entry means the report is incomplete.
 Look for `diagnostic_error` under the same job UUID for a copy, report or
-deadline failure. The mismatch verdict stands and local scoring continues.
+deadline failure. VCF reports are retained for differing records or headers
+even when the two scores match. A diagnostic failure leaves the measured
+score comparison intact.
 
 ## Prometheus metrics
 

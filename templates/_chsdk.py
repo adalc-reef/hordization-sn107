@@ -27,6 +27,7 @@ from compute_horde_sdk.v1.local import (
 from . import _common, _chsdk_compare
 from ._chsdk_callers import primary_caller
 from ._chsdk_compare import ComparisonRound
+from ._chsdk_scoring import active_score_comparison, start_score_comparison
 from ._chsdk_diagnostics import Mismatch
 
 DEFAULT_CHSDK_VALIDATOR_HOTKEY = "5Hjbf5s2Cb4xuYGLKUGVEkwQrMpSMYvnatJxVenMnjodtEKi"
@@ -211,6 +212,9 @@ class _Runner:
             f"CHSDK remote {caller.name} starting comparison round={round_label} "
             f"miner={caller.miner} attempt={spec.container_name}"
         )
+        scoring = active_score_comparison.get()
+        if scoring is not None:
+            scoring.caller, scoring.attempt = caller.name, spec.container_name
         remote = asyncio.create_task(_chsdk_compare.run_remote(
             ctx, spec, caller, remote_deadline, _remote_keys, _record_remote_job,
         ))
@@ -251,12 +255,19 @@ class _Runner:
                         diagnostics = Mismatch(job, caller.name, round_label, caller.miner, spec.container_name)
             except (asyncio.CancelledError, Exception) as exc:
                 reason = str(exc) if isinstance(exc, _chsdk_compare.Unavailable) else type(exc).__name__
+            if scoring is not None:
+                if local_status != "ok":
+                    scoring.local_reason = f"local caller failed ({local_status})"
+                scoring.vcf = outcome
+                scoring.report = diagnostics.report if diagnostics else None
+                if remote_status != "ok":
+                    scoring.remote_reason = reason
             location = (f" job={job} diagnostic_dir={diagnostics.directory} report={diagnostics.report}"
                         if diagnostics else "")
             bt.logging.info(
-                f"{caller.name} comparison round={round_label} miner={caller.miner} attempt={spec.container_name} "
+                f"{caller.name} VCF comparison round={round_label} miner={caller.miner} attempt={spec.container_name} "
                 f"local={local_status} local_seconds={local_elapsed:.3f} "
-                f"remote={remote_status} remote_seconds={remote_elapsed:.3f} result={outcome} reason={reason}{location}"
+                f"remote={remote_status} remote_seconds={remote_elapsed:.3f} vcf_comparison={outcome} reason={reason}{location}"
             )
             if diagnostics:
                 # The worker owns the download until copying and reporting finish.

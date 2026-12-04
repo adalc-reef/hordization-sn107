@@ -223,9 +223,10 @@ def test_pair_with_http_volumes(tmp_path, monkeypatch, caplog, endpoint, request
         validator._score_single_miner = score_then_fail
         validator._restore_score_tracker = Mock()
     assert asyncio.run(validator._score_round_submissions(round_id)) is (not scoring_error)
-    assert caplog.text.count("result=match") == 1
-    validator.happy_scorer.score_vcf.assert_called_once()
+    assert caplog.text.count("score_comparison=unavailable vcf_comparison=match") == 1
     authoritative = tmp_path / "output" / "scoring" / safe_round_dir_name(round_id) / filename
-    assert validator.happy_scorer.score_vcf.call_args.kwargs["query_vcf"] == str(authoritative)
+    local, remote = validator.happy_scorer.score_vcf.call_args_list
+    assert local.kwargs["query_vcf"] == str(authoritative)
+    assert Path(remote.kwargs["query_vcf"]).parent != authoritative.parent
     assert _common.count_variants(authoritative) > 0
     assert storage.list_objects_v2(Bucket="comparison", Prefix="chsdk/")["KeyCount"] == 0

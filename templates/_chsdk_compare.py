@@ -1,7 +1,4 @@
-"""Round inputs, remote job lifetime, and caller record comparison.
-
-After binding, mutable execution state belongs to the CHSDK runner's event loop.
-"""
+"""Round inputs, remote job lifetime, score comparison and indexed VCF diagnostics."""
 import asyncio
 import gzip
 import hashlib
@@ -22,6 +19,7 @@ from compute_horde_sdk.v1 import (
 from utils.path_utils import safe_round_dir_name
 from utils.reference_inventory import MINER_DATA_FILES
 from . import _common
+from ._chsdk_scoring import active_score_comparison
 from ._chsdk_storage import Store, StorageConfigurationError
 
 _background = set()
@@ -243,6 +241,9 @@ async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
             f"attempt={spec.container_name} validator={target} budget_seconds={remaining}"
         )
         job = await client.create_job(job_spec)
+        score_comparison = active_score_comparison.get()
+        if score_comparison is not None:
+            score_comparison.job = str(job.uuid)
         bt.logging.info(f"CHSDK remote {caller.name} submitted attempt={spec.container_name} job={job.uuid}")
 
         def log_status(remote_job, entry):
@@ -261,6 +262,8 @@ async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
             try:
                 if await asyncio.to_thread(store.retrieve, key, directory, name, deadline):
                     pending.remove(key)
+                if score_comparison is not None:
+                    score_comparison.keep_file(Path(directory.name) / name, output)
                 bt.logging.info(f"CHSDK remote {caller.name} job={job.uuid} retrieved={name}")
             except Exception as exc:
                 bt.logging.warning(f"CHSDK remote {caller.name} job={job.uuid} retrieval failed for {name}: "
