@@ -64,7 +64,9 @@ class ScoreComparison:
         self.local_reason = "local VCF scoring produced no valid score"
         self.remote_reason = "remote output unavailable"
         self.vcf = "unavailable"
+        self.vcf_summary = None
         self.report = None
+        self.report_mismatch = None
 
     def keep_file(self, source, output):
         # The debug worker owns the download and may outlive its deadline.
@@ -144,3 +146,23 @@ class ScoreComparison:
             )
             if self.directory is not None:
                 cleanup(self.directory)
+
+        if verdict == "mismatch" and self.report_mismatch is not None:
+            details = {
+                "reason": "Minos SN107 combined_final score mismatch",
+                "round_id": self.round_id,
+                "caller": self.caller,
+                "attempt": self.attempt,
+                "scoring_version": self.scoring_version,
+                "local_score": local,
+                "remote_score": remote,
+                "difference": difference,
+                "positive_score_tolerance": ROUND_SCORE_TOLERANCE,
+                "vcf_comparison": self.vcf,
+            }
+            if self.vcf_summary is not None:
+                details["vcf"] = self.vcf_summary
+            try:
+                self.report_mismatch(details)
+            except Exception as exc:
+                bt.logging.warning(f"CHSDK external report scheduling failed job={self.job} error={type(exc).__name__}")

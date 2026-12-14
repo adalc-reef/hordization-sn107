@@ -137,6 +137,12 @@ def _differences(local, remote, suffix, columns, deadline):
                     y = next(right, None)
 
 
+def record_summary(local, remote):
+    """Summarize ordered records without disclosing headers or raw variants."""
+    return dict(local_records=local.count, remote_records=remote.count,
+                local_sha256=local.digest.hex(), remote_sha256=remote.digest.hex())
+
+
 class Mismatch:
     def __init__(self, job, caller, round_label, miner, attempt):
         self.context = dict(job=job, caller=caller, round=round_label, miner=miner, attempt=attempt)
@@ -196,8 +202,7 @@ class Mismatch:
 
     def collect(self, download, local, suffix, fingerprints, deadline):
         a, b = fingerprints
-        summary = dict(**self.context, local_records=a.count, remote_records=b.count,
-                       local_sha256=a.digest.hex(), remote_sha256=b.digest.hex())
+        summary = dict(**self.context, **record_summary(a, b))
         if a.header != b.header:
             summary.update(local_header=a.header.decode(errors="backslashreplace"),
                            remote_header=b.header.decode(errors="backslashreplace"))

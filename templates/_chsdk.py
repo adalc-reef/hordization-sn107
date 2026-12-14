@@ -28,7 +28,7 @@ from . import _common, _chsdk_compare
 from ._chsdk_callers import primary_caller
 from ._chsdk_compare import ComparisonRound
 from ._chsdk_scoring import active_score_comparison, start_score_comparison
-from ._chsdk_diagnostics import Mismatch
+from ._chsdk_diagnostics import Mismatch, record_summary
 
 DEFAULT_CHSDK_VALIDATOR_HOTKEY = "5Hjbf5s2Cb4xuYGLKUGVEkwQrMpSMYvnatJxVenMnjodtEKi"
 
@@ -259,6 +259,7 @@ class _Runner:
                 if local_status != "ok":
                     scoring.local_reason = f"local caller failed ({local_status})"
                 scoring.vcf = outcome
+                scoring.vcf_summary = record_summary(*fingerprints) if diagnostics else None
                 scoring.report = diagnostics.report if diagnostics else None
                 if remote_status != "ok":
                     scoring.remote_reason = reason

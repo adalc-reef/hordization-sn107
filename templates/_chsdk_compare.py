@@ -5,6 +5,7 @@ import hashlib
 import re
 import tempfile
 import time
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 from typing import NamedTuple
@@ -25,6 +26,7 @@ from ._chsdk_storage import Store, StorageConfigurationError
 _background = set()
 ROUND_CACHE_TTL_SECONDS = 2 * 60 * 60
 REFERENCE_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+REPORT_TIMEOUT_SECONDS = 10
 
 
 def background(coro):
@@ -231,8 +233,9 @@ async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
         download_time_limit_sec=download_budget, execution_time_limit_sec=remaining - download_budget - upload_budget,
         upload_time_limit_sec=upload_budget,
     )
-    client = ComputeHordeClient(hotkey=signing_key, compute_horde_validator_hotkey=target,
-                                facilitator_url="https://facilitator.computehorde.io/")
+    make_client = partial(ComputeHordeClient, hotkey=signing_key, compute_horde_validator_hotkey=target,
+                          facilitator_url="https://facilitator.computehorde.io/")
+    client = make_client()
     pending = set(files.values())
     terminal = False
     try:
@@ -243,7 +246,7 @@ async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
         job = await client.create_job(job_spec)
         score_comparison = active_score_comparison.get()
         if score_comparison is not None:
-            score_comparison.job = str(job.uuid)
+            score_comparison.job = str(job.uuid) if job.uuid else None
         bt.logging.info(f"CHSDK remote {caller.name} submitted attempt={spec.container_name} job={job.uuid}")
 
         def log_status(remote_job, entry):
@@ -256,6 +259,12 @@ async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
         if not succeeded:
             bt.logging.warning(f"CHSDK remote {caller.name} job={job.uuid} status={job.status.value}")
             raise Unavailable("remote job " + job.status.value)
+        if score_comparison is not None and score_comparison.job:
+            # Scoring finishes on the validator loop after this client has closed.
+            # Keep the original signer and dispatch any report on the CHSDK loop.
+            score_comparison.report_mismatch = partial(
+                _schedule_report, asyncio.get_running_loop(), make_client, score_comparison.job,
+            )
         directory = tempfile.TemporaryDirectory(prefix="minos-chsdk-")
         error = None
         for name, key in files.items():
@@ -292,6 +301,23 @@ async def _close_client(client):
         await asyncio.wait_for(client._client.aclose(), 3)
     except Exception as exc:
         bt.logging.warning(f"CHSDK client close failed: {type(exc).__name__}")
+
+
+def _schedule_report(loop, make_client, job_uuid, details):
+    async def send():
+        client = None
+        try:
+            client = make_client()
+            async with asyncio.timeout(REPORT_TIMEOUT_SECONDS):
+                await client.report_external_cheated_job(job_uuid=job_uuid, details=details)
+            bt.logging.info(f"CHSDK external report sent job={job_uuid}")
+        except Exception as exc:
+            bt.logging.warning(f"CHSDK external report failed job={job_uuid} error={type(exc).__name__}")
+        finally:
+            if client is not None:
+                await _close_client(client)
+
+    loop.call_soon_threadsafe(lambda: background(send()))
 
 
 async def run_remote(ctx, spec, caller, deadline, remote_keys, record_job):

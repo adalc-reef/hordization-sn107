@@ -152,8 +152,8 @@ def pair(runtime, tmp_path, monkeypatch, caplog):
     store = MemoryStore()
     monkeypatch.setattr(comparison, "Store", lambda: store)
     monkeypatch.setattr(_chsdk, "_remote_keys", lambda: ("signer", "target"))
-    state = SimpleNamespace(specs=[], status=ComputeHordeJobStatus.COMPLETED, genotype="0/1",
-                            submitted=threading.Event(), stalled=None, bad_index=False, rows=None)
+    state = SimpleNamespace(specs=[], clients=[], report=AsyncMock(), status=ComputeHordeJobStatus.COMPLETED,
+                            submitted=threading.Event(), stalled=None, bad_index=False, genotype="0/1", rows=None)
     outdir = tmp_path / "remote"
     outdir.mkdir()
 
@@ -162,10 +162,17 @@ def pair(runtime, tmp_path, monkeypatch, caplog):
         error = None
 
         def __init__(self, **kwargs):
+            state.clients.append(self)
+            self.settings = kwargs
+            self.closed = False
             self._client = self
 
         async def aclose(self):
-            pass
+            self.closed = True
+
+        async def report_external_cheated_job(self, job_uuid, details):
+            assert not self.closed
+            await state.report(job_uuid, details)
 
         async def create_job(self, spec):
             state.specs.append(spec)
@@ -746,30 +753,66 @@ def test_report_failure_marks_partial_evidence(pair, caplog, monkeypatch):
     assert "vcf_comparison=mismatch" in caplog.text and "vcf_comparison=unavailable" not in caplog.text
     assert '"report_complete": false' in caplog.text and "private exception text" not in caplog.text
 
+
+def assert_external_report(state, attempt, version, local, vcf_comparison):
+    original, reporter = state.clients
+    assert reporter.settings == original.settings
+    details = {
+        "reason": "Minos SN107 combined_final score mismatch",
+        "round_id": "round",
+        "caller": "DeepVariant",
+        "attempt": attempt,
+        "scoring_version": version,
+        "local_score": local,
+        "remote_score": 0.3,
+        "difference": 0.3 - local,
+        "positive_score_tolerance": 1e-9,
+        "vcf_comparison": vcf_comparison,
+    }
+    if vcf_comparison == "mismatch":
+        directory, = diagnostics.ROOT.iterdir()
+        evidence = report_events(directory)[0]
+        fields = ("local_records", "remote_records", "local_sha256", "remote_sha256")
+        details["vcf"] = {key: evidence[key] for key in fields}
+    state.report.assert_awaited_once_with("test-job-1", details)
+
+
 @pytest.mark.parametrize("version,scenario,expected", [
     ("v2", "confidence", "match"), ("v1", "confidence", "match"),
     ("v2", "different genotype", "mismatch"), ("v2", "remote scoring error", "unavailable"),
     ("v2", "local scoring error", "unavailable"), ("v2", "capacity", "unavailable"),
     ("v2", "report failure", "match"), ("v2", "invalid index", "match"),
-    ("v2", "missing index", "match"),
+    ("v2", "missing index", "match"), ("v2", "different genotype without index", "mismatch"),
+    ("v2", "external report failure", "mismatch"), ("v2", "external report timeout", "mismatch"),
 ])
-def test_validator_compares_ranked_scores(pair, tmp_path, caplog, monkeypatch, version, scenario, expected):
+def test_validator_compares_ranked_scores(pair, runtime, tmp_path, caplog, monkeypatch, version, scenario, expected):
     from neurons.validator import Validator
     from tests.test_scoring_chain import HEADER, _row
 
+    runner, _, engines, _, _ = runtime
     ctx, store, state, _ = pair
     work = ctx.bam.parent
     query = work / "miner_test_key.vcf.gz"
     vcf(query, rows=[row(10)])
-    genotype = "1/1" if scenario == "different genotype" else "0/1"
+    different_genotype = scenario in ("different genotype", "different genotype without index",
+                                       "external report failure", "external report timeout")
+    genotype = "1/1" if different_genotype else "0/1"
     state.rows = [row(10, sample=f"{genotype}:58:58,0,85", qual="58")]
+    if scenario == "external report failure":
+        state.report.side_effect = RuntimeError("private facilitator response")
+    if scenario == "external report timeout":
+        async def stalled(*args):
+            await asyncio.sleep(60)
+
+        monkeypatch.setattr(comparison, "REPORT_TIMEOUT_SECONDS", 0.05)
+        state.report.side_effect = stalled
     if scenario == "capacity":
         state.status = ComputeHordeJobStatus.REJECTED
     if scenario == "report failure":
         monkeypatch.setattr(diagnostics, "_differences", Mock(side_effect=OSError()))
     if scenario == "invalid index":
         state.bad_index = True
-    if scenario == "missing index":
+    if scenario in ("missing index", "different genotype without index"):
         retrieve = store.retrieve
 
         def missing_index(key, directory, name, deadline):
@@ -822,8 +865,19 @@ def test_validator_compares_ranked_scores(pair, tmp_path, caplog, monkeypatch, v
         ctx.bam, ctx.reference, sdf, bed, truth, ctx.region, submitted, {}, mutations,
     ))
 
+    async def finish_background_work():
+        tasks = [task for task in comparison._background if task.get_loop() == asyncio.get_running_loop()]
+        await asyncio.wait_for(asyncio.gather(*tasks), 2)
+
+    runner.call(finish_background_work())
+    assert all(client.closed for client in state.clients)
+    if expected != "mismatch":
+        state.report.assert_not_awaited()
+        assert len(state.clients) == 1
+
     summary, = [rec.message for rec in caplog.records if "score_comparison=" in rec.message]
-    debug = "unavailable" if scenario in ("capacity", "invalid index", "missing index") else "mismatch"
+    no_diagnostics = scenario in ("capacity", "invalid index", "missing index", "different genotype without index")
+    debug = "unavailable" if no_diagnostics else "mismatch"
     assert f"score_comparison={expected} vcf_comparison={debug} result={expected}" in summary
     assert "DeepVariant comparison round=round miner=test_key attempt=minos-" in summary
     assert f"job=test-job-1 scoring_version={version}" in summary
@@ -855,6 +909,14 @@ def test_validator_compares_ranked_scores(pair, tmp_path, caplog, monkeypatch, v
             assert f"remote_score={local} difference=0.0" in summary
         elif expected == "mismatch":
             assert f"remote_score=0.3 difference={0.3 - local}" in summary
+            assert_external_report(state, engines[0].create_kwargs["name"], version, local, debug)
+            if scenario == "external report failure":
+                assert "external report failed job=test-job-1 error=RuntimeError" in caplog.text
+                assert "private facilitator response" not in caplog.text
+            elif scenario == "external report timeout":
+                assert "external report failed job=test-job-1 error=TimeoutError" in caplog.text
+            else:
+                assert "external report sent job=test-job-1" in caplog.text
     if scenario == "remote scoring error":
         assert "remote_score=None difference=None" in summary and "RuntimeError" in summary
     if scenario == "confidence":

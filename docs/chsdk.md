@@ -95,6 +95,25 @@ The separate `vcf_comparison` checks the VCF column header and all decompressed
 record lines in order. It also streams each VCF through its own tabix index and
 verifies that indexed retrieval reproduces the sequential read.
 
+## Automatic mismatch reports
+
+When `score_comparison=mismatch`, Minos calls
+`ComputeHordeClient.report_external_cheated_job()` once for the original
+Compute Horde job UUID. The submitting hotkey signs the report and must be
+allowlisted by Compute Horde. A VCF difference alone, a failed job or an
+unavailable score does not trigger a report.
+
+The report includes the round ID, caller, attempt, scoring version, local and
+remote `combined_final` scores, their difference, the positive-score tolerance
+and the VCF comparison verdict. When the VCFs differ, it also includes each
+side's record count and ordered-record SHA-256 digest. Raw records, headers,
+the Minos miner hotkey, file paths and transfer URLs stay out of the report.
+
+Reporting runs in the background with a 10-second timeout. Search the log for
+`CHSDK external report sent` or `CHSDK external report failed` and the job UUID.
+A failed report leaves local scoring, ranking and diagnostics unchanged.
+Pending reports are held in memory and do not survive a validator restart.
+
 ## Inspecting a mismatch
 
 Search the validator's PM2 log for `job=<CH job UUID>`. When the VCFs differ,
