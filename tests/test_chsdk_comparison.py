@@ -1,6 +1,7 @@
 """Comparison contracts with a fake facilitator/engine and disposable round data."""
 import asyncio
 import gzip
+import hashlib
 import io
 import json
 import logging
@@ -59,11 +60,20 @@ def report_events(directory):
     return [json.loads(line) for line in (directory / "report.jsonl").read_text().splitlines()]
 
 
+@pytest.mark.parametrize("value", ["-0.01", "1.01", "100", "nan", "inf", "", "bad"])
+def test_invalid_local_fraction(monkeypatch, tmp_path, value):
+    monkeypatch.setenv("CHSDK_LOCAL_CROSS_VALIDATION_FRACTION", value)
+    with pytest.raises(ValueError, match="CHSDK_LOCAL_CROSS_VALIDATION_FRACTION"):
+        comparison.ComparisonRound("round", tmp_path)
+
+
 @pytest.mark.parametrize("source", ["primary", "backup", "built"])
 def test_round_preparation_and_refresh(tmp_path, monkeypatch, source):
     from neurons import validator as validator_module
 
+    monkeypatch.delenv("CHSDK_LOCAL_CROSS_VALIDATION_FRACTION", raising=False)
     ctx = comparison.ComparisonRound("test-round", tmp_path)
+    assert ctx.local_fraction == 1
     bam = tmp_path / "platform" / "a.bam"
     ref = inputs(tmp_path, bam)
     routes = {"/reads": {"body": bam.read_bytes()}, "/truth": {"body": gzip.compress(b"chr20\t10\n")},
@@ -99,6 +109,14 @@ def test_round_preparation_and_refresh(tmp_path, monkeypatch, source):
         fresh = comparison.ComparisonRound(ctx.round_id, tmp_path)
         assert validator._download_round_files(ctx.round_id, data, fresh)
         assert fresh.urls["round.bam"] is None
+
+        monkeypatch.setenv("CHSDK_LOCAL_CROSS_VALIDATION_FRACTION", "0.5")
+        data["bam_presigned_url_backup"] = server.url("/reads")
+        restarted = comparison.ComparisonRound(ctx.round_id, tmp_path)
+        assert validator._download_round_files(ctx.round_id, data, restarted)
+        assert restarted.urls["round.bam"] == data["bam_presigned_url_backup"]
+        assert validator._download_round_files(ctx.round_id, data, restarted)
+        assert server.hits.count(("GET", "/reads")) == 2
     finally:
         server.close()
 
@@ -137,7 +155,11 @@ class MemoryStore(Store):
 
 
 @pytest.fixture
-def pair(runtime, tmp_path, monkeypatch, caplog):
+def pair(runtime, tmp_path, monkeypatch, caplog, request):
+    if hasattr(request, "param"):
+        monkeypatch.setenv("CHSDK_LOCAL_CROSS_VALIDATION_FRACTION", request.param)
+    else:
+        monkeypatch.delenv("CHSDK_LOCAL_CROSS_VALIDATION_FRACTION", raising=False)
     runner, queued, _, launch, _ = runtime
     caplog.set_level(logging.WARNING)
     caplog.set_level(logging.INFO, logger="bittensor")
@@ -428,6 +450,7 @@ def test_partial_retrieval_and_cleanup_retry(pair, caplog, monkeypatch):
     assert "secret marker" not in caplog.text
 
 
+@pytest.mark.parametrize("pair", ["0", "1"], indirect=True)
 def test_other_invocations_never_enter_comparison(pair, runtime, monkeypatch):
     _, _, state, _ = pair
     seen = []
@@ -444,6 +467,33 @@ def test_other_invocations_never_enter_comparison(pair, runtime, monkeypatch):
         command = ["docker", "run", "--rm", "--name", _common.container_name("helper"), image, *args]
         assert runtime[3](command).result(2).returncode == 0
     assert not seen and not state.specs
+
+
+@pytest.mark.parametrize("pair", ["0"], indirect=True)
+@pytest.mark.parametrize("tool,suffix", [("gatk", ".tbi"), ("deepvariant", ".tbi"), ("bcftools", ".csi")])
+def test_remote_only_creates_caller_output(pair, runtime, tmp_path, tool, suffix):
+    from templates import load_template
+
+    ctx, _, state, _ = pair
+    output = ctx.bam.parent / "miner_remote.vcf.gz"
+    result = load_template(tool).variant_call(ctx.bam, ctx.reference, output, ctx.region, {"threads": 1})
+    assert result["success"] and result["variant_count"] == 1
+    assert len(state.specs) == 1 and not runtime[2]
+    for path in (output, Path(str(output) + suffix)):
+        assert path.read_bytes() == (tmp_path / "remote" / path.name).read_bytes()
+
+
+@pytest.mark.parametrize("pair", ["0.25"], indirect=True)
+def test_sampling_is_per_job_with_one_score_source_per_round(pair, runtime, monkeypatch, tmp_path):
+    ctx, _, state, call = pair
+    monkeypatch.setenv("CHSDK_LOCAL_CROSS_VALIDATION_FRACTION", "1")
+    draws = iter([0.75, 0.24, 0.25, 0.9])
+    monkeypatch.setattr(_chsdk, "random", lambda: next(draws))
+    for miner in ("one", "two", "three", "four"):
+        assert call(miner).result(3).returncode == 0
+        filename = f"miner_{miner}.vcf.gz"
+        assert (ctx.bam.parent / filename).read_bytes() == (tmp_path / "remote" / filename).read_bytes()
+    assert len(state.specs) == 4 and len(runtime[2]) == 1
 
 
 def test_late_put_after_interrupted_wait(pair, runtime):
@@ -777,19 +827,11 @@ def assert_external_report(state, attempt, version, local, vcf_comparison):
     state.report.assert_awaited_once_with("test-job-1", details)
 
 
-@pytest.mark.parametrize("version,scenario,expected", [
-    ("v2", "confidence", "match"), ("v1", "confidence", "match"),
-    ("v2", "different genotype", "mismatch"), ("v2", "remote scoring error", "unavailable"),
-    ("v2", "local scoring error", "unavailable"), ("v2", "capacity", "unavailable"),
-    ("v2", "report failure", "match"), ("v2", "invalid index", "match"),
-    ("v2", "missing index", "match"), ("v2", "different genotype without index", "mismatch"),
-    ("v2", "external report failure", "mismatch"), ("v2", "external report timeout", "mismatch"),
-])
-def test_validator_compares_ranked_scores(pair, runtime, tmp_path, caplog, monkeypatch, version, scenario, expected):
+def score_submission(pair, runtime, tmp_path, monkeypatch, version, scenario):
     from neurons.validator import Validator
     from tests.test_scoring_chain import HEADER, _row
 
-    runner, _, engines, _, _ = runtime
+    runner = runtime[0]
     ctx, store, state, _ = pair
     work = ctx.bam.parent
     query = work / "miner_test_key.vcf.gz"
@@ -835,12 +877,14 @@ def test_validator_compares_ranked_scores(pair, runtime, tmp_path, caplog, monke
     def happy(query_vcf, **kwargs):
         assert kwargs == inputs
         path = Path(query_vcf)
-        if path != query and scenario == "remote scoring error":
-            raise RuntimeError("hap.py failed")
-        if path == query and scenario == "local scoring error":
-            return None
         with gzip.open(path, "rt") as stream:
-            record, = (line.split() for line in stream if not line.startswith("#"))
+            lines = stream.readlines()
+        remote = "##source=remote\n" in lines
+        if remote and scenario == "remote scoring error":
+            raise RuntimeError("hap.py failed")
+        if not remote and scenario == "local scoring error":
+            return None
+        record, = (line.split() for line in lines if not line.startswith("#"))
         gt = record[-1].split(":")[0]
         decision = "TP" if gt == "0/1" else "FN"
         annotated = path.parent / f"happy_{path.stem}.vcf.gz"
@@ -857,7 +901,8 @@ def test_validator_compares_ranked_scores(pair, runtime, tmp_path, caplog, monke
     validator.happy_scorer = SimpleNamespace(score_vcf=Mock(side_effect=happy))
     validator.wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="validator"))
     validator.platform_client = SimpleNamespace(upload_file_to_s3=AsyncMock(return_value=True))
-    validator.platform_client.submit_score = AsyncMock(return_value={"accepted": True})
+    validator.platform_client.submit_score = AsyncMock(return_value={"accepted": True, "score_id": "id"})
+    validator.platform_client.submit_variant_results = AsyncMock()
     validator.score_tracker = SimpleNamespace(update=Mock(side_effect=lambda miner, score: score))
     submitted = []
     asyncio.run(validator._score_single_miner(
@@ -871,6 +916,20 @@ def test_validator_compares_ranked_scores(pair, runtime, tmp_path, caplog, monke
 
     runner.call(finish_background_work())
     assert all(client.closed for client in state.clients)
+    return validator, query, submitted
+
+
+@pytest.mark.parametrize("version,scenario,expected", [
+    ("v2", "confidence", "match"), ("v1", "confidence", "match"),
+    ("v2", "different genotype", "mismatch"), ("v2", "remote scoring error", "unavailable"),
+    ("v2", "local scoring error", "unavailable"), ("v2", "capacity", "unavailable"),
+    ("v2", "report failure", "match"), ("v2", "invalid index", "match"),
+    ("v2", "missing index", "match"), ("v2", "different genotype without index", "mismatch"),
+    ("v2", "external report failure", "mismatch"), ("v2", "external report timeout", "mismatch"),
+])
+def test_validator_compares_ranked_scores(pair, runtime, tmp_path, caplog, monkeypatch, version, scenario, expected):
+    validator, query, submitted = score_submission(pair, runtime, tmp_path, monkeypatch, version, scenario)
+    work, state, engines = query.parent, pair[2], runtime[2]
     if expected != "mismatch":
         state.report.assert_not_awaited()
         assert len(state.clients) == 1
@@ -925,6 +984,67 @@ def test_validator_compares_ranked_scores(pair, runtime, tmp_path, caplog, monke
         events = report_events(directory)
         assert {e["field"] for e in events if e["event"] == "difference"} == {"QUAL", "sample.GQ", "sample.PL"}
         assert len(events[-1]["retained"]) == 4
+
+
+@pytest.mark.parametrize("pair,draw,sampled", [
+    ("0", 0.0, False), ("0.25", 0.25, False), ("0.25", 0.24, True),
+], indirect=["pair"])
+def test_remote_scores_and_artifacts_for_all_jobs(pair, runtime, tmp_path, caplog, monkeypatch, draw, sampled):
+    monkeypatch.setattr(_chsdk, "random", lambda: draw)
+    validator, query, submitted = score_submission(pair, runtime, tmp_path, monkeypatch, "v2", "different genotype")
+    state, engines = pair[2], runtime[2]
+    assert len(state.specs) == 1 and len(engines) == int(sampled)
+    assert submitted == ["test_key"]
+    validator.score_tracker.update.assert_called_once_with("test_key", 0.3)
+    client = validator.platform_client
+    client.submit_score.assert_awaited_once()
+    score = client.submit_score.await_args.kwargs
+    assert score["snp_f1"] == 0 and score["additional_metrics"]["combined_final"] == 0.3
+    remote = (tmp_path / "remote" / query.name).read_bytes()
+    assert score["output_vcf_sha256"] == hashlib.sha256(remote).hexdigest()
+    uploads = [Path(c.args[0]) for c in client.upload_file_to_s3.await_args_list]
+    assert uploads == [query, query.parent / f"happy_{query.stem}.vcf.gz"]
+    assert query.read_bytes() == remote
+    assert client.submit_variant_results.await_args.kwargs["results"][0]["called_genotype"] == "1/1"
+    assert validator.happy_scorer.score_vcf.call_count == 1 + int(sampled)
+    assert not list(query.parent.glob("minos-chsdk-*"))
+    if sampled:
+        assert_external_report(state, engines[0].create_kwargs["name"], "v2", 1.0, "mismatch")
+        directory, = diagnostics.ROOT.iterdir()
+        assert (directory / "remote" / query.name).read_bytes() == remote
+        assert (directory / "local" / query.name).read_bytes() != remote
+    else:
+        assert "local_score=None remote_score=0.3" in caplog.text
+        assert "local caller skipped" in caplog.text
+        state.report.assert_not_awaited()
+
+
+@pytest.mark.parametrize("pair", ["0.5"], indirect=True)
+@pytest.mark.parametrize("scenario", ["capacity", "invalid index", "missing index", "remote scoring error",
+                                     "local caller error", "local launch error", "local scoring error"])
+def test_sample_never_changes_score_source(pair, runtime, tmp_path, monkeypatch, scenario):
+    monkeypatch.setattr(_chsdk, "random", lambda: 0.1)
+    if scenario == "local caller error":
+        runtime[1].append(Engine(returncode=23))
+    if scenario == "local launch error":
+        engine = Engine()
+        engine.create_error = OSError("test launch failure")
+        runtime[1].append(engine)
+    validator, query, submitted = score_submission(pair, runtime, tmp_path, monkeypatch, "v2", scenario)
+    assert len(pair[2].specs) == len(runtime[2]) == 1
+    pair[2].report.assert_not_awaited()
+    if scenario.startswith("local"):
+        assert submitted == ["test_key"]
+        validator.platform_client.submit_score.assert_awaited_once()
+        validator.score_tracker.update.assert_called_once_with("test_key", 1.0)
+        assert query.read_bytes() == (tmp_path / "remote" / query.name).read_bytes()
+    else:
+        assert submitted == []
+        validator.platform_client.submit_score.assert_not_awaited()
+        validator.score_tracker.update.assert_not_called()
+        if scenario != "remote scoring error":
+            validator.platform_client.upload_file_to_s3.assert_not_awaited()
+    assert not list(query.parent.glob("minos-chsdk-*"))
 
 
 @pytest.mark.parametrize("local,remote,expected", [

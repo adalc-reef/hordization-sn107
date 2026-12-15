@@ -2,6 +2,7 @@
 import asyncio
 import gzip
 import hashlib
+import os
 import re
 import tempfile
 import time
@@ -40,6 +41,16 @@ class Unavailable(Exception):
     """The remote comparison could not be completed."""
 
 
+def local_fraction() -> float:
+    try:
+        fraction = float(os.getenv("CHSDK_LOCAL_CROSS_VALIDATION_FRACTION", "1"))
+        if 0 <= fraction <= 1:
+            return fraction
+    except ValueError:
+        pass
+    raise ValueError("CHSDK_LOCAL_CROSS_VALIDATION_FRACTION must be a number between 0 and 1")
+
+
 def resource(url):
     try:
         parsed = urlsplit(url)
@@ -57,6 +68,7 @@ class ComparisonRound:
     def __init__(self, round_id, base_dir):
         self.round_id = round_id
         self.base_dir = base_dir
+        self.local_fraction = local_fraction()
         self.prefix = f"chsdk/{safe_round_dir_name(round_id)}/{uuid4().hex}"
         self.bam = None
         self.urls = {}
@@ -70,8 +82,18 @@ class ComparisonRound:
         self.pending_cleanup = set()
         self.index_lease_end = 0.0
 
+    @property
+    def remote_primary(self):
+        return self.local_fraction < 1
+
     def refresh_sources(self, *bam_candidates):
         self.candidates = tuple(u for u in bam_candidates if isinstance(u, str))
+        # A previous process's cache has no observed URL to give CH. Refresh
+        # once, then reuse the download while the same source remains available.
+        previous = self.urls.get("round.bam")
+        if self.remote_primary and not (previous and any(resource(u) == resource(previous) for u in self.candidates)):
+            bam_path = self.base_dir / "output" / "scoring" / safe_round_dir_name(self.round_id) / "round.bam"
+            bam_path.unlink(missing_ok=True)
         self.built_index = False
         self.urls.pop("round.bam.bai", None)
 
@@ -265,13 +287,14 @@ async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
             score_comparison.report_mismatch = partial(
                 _schedule_report, asyncio.get_running_loop(), make_client, score_comparison.job,
             )
-        directory = tempfile.TemporaryDirectory(prefix="minos-chsdk-")
+        # Stage authoritative downloads on the output filesystem for atomic replacement.
+        directory = tempfile.TemporaryDirectory(prefix="minos-chsdk-", dir=output.parent if ctx.remote_primary else None)
         error = None
         for name, key in files.items():
             try:
                 if await asyncio.to_thread(store.retrieve, key, directory, name, deadline):
                     pending.remove(key)
-                if score_comparison is not None:
+                if score_comparison is not None and not ctx.remote_primary:
                     score_comparison.keep_file(Path(directory.name) / name, output)
                 bt.logging.info(f"CHSDK remote {caller.name} job={job.uuid} retrieved={name}")
             except Exception as exc:
@@ -281,7 +304,15 @@ async def _execute(ctx, spec, caller, deadline, remote_keys, set_outcome):
         if error is not None:
             directory.cleanup()
             raise Unavailable(error)
-        return directory, output, str(job.uuid)
+        verified = None
+        if ctx.remote_primary:
+            try:
+                verified = await asyncio.to_thread(fingerprint, Path(directory.name) / output.name,
+                                                   deadline, caller.index_suffix)
+            except Exception:
+                directory.cleanup()
+                raise
+        return directory, output, str(job.uuid), verified
     finally:
         if pending:
             cleanup = background(delete_keys(store, tuple(pending)))
@@ -397,12 +428,42 @@ def fingerprint(path, deadline, index_suffix=".tbi"):
     return Fingerprint(header.rstrip(b"\r\n"), records.digest(), count)
 
 
-def compare(directory, output, deadline, index_suffix=".tbi"):
+def install_remote(directory, output, index_suffix, keep_local):
+    """Put the verified CH pair at the template's output path, retaining any local sample."""
+    local = None
+    index = Path(str(output) + index_suffix)
+    if keep_local and output.is_file():
+        try:
+            local = tempfile.TemporaryDirectory(prefix="minos-chsdk-local-", dir=output.parent)
+            for path in (output, index):
+                if path.exists():
+                    path.replace(Path(local.name) / path.name)
+        except OSError as exc:
+            bt.logging.warning(f"CHSDK could not preserve local sample: {type(exc).__name__}")
+            if local:
+                local.cleanup()
+            local = None
+
+    # A previous attempt may have used a different caller and index format.
+    other_suffix = ".tbi" if index_suffix == ".csi" else ".csi"
+    Path(str(output) + other_suffix).unlink(missing_ok=True)
+    for path in (index, output):
+        source = Path(directory.name) / path.name
+        if local:
+            # The comparison worker owns the download until diagnostics finish.
+            staged = source.with_name(source.name + ".ready")
+            staged.hardlink_to(source)
+            source = staged
+        source.replace(path)
+    return local
+
+
+def compare(directory, output, deadline, index_suffix=".tbi", verified_remote=None):
     """Release the download here unless a verified mismatch needs it for diagnostics."""
     mismatch = False
     try:
         local = fingerprint(output, deadline, index_suffix)
-        remote = fingerprint(Path(directory.name) / output.name, deadline, index_suffix)
+        remote = verified_remote or fingerprint(Path(directory.name) / output.name, deadline, index_suffix)
         mismatch = (local.header, local.digest) != (remote.header, remote.digest)
         if mismatch:
             return local, remote

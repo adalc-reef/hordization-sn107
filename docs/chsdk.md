@@ -12,30 +12,43 @@ CONTAINER_RUNNER=chsdk
 CHSDK_S3_BUCKET=<private bucket>
 CHSDK_S3_ACCESS_KEY_ID=<access key>
 CHSDK_S3_SECRET_ACCESS_KEY=<secret key>
+CHSDK_LOCAL_CROSS_VALIDATION_FRACTION=1
 ```
 
 The validator uses these explicit credentials for GetObject, PutObject and
 DeleteObject under `chsdk/` and discovers the bucket region with HeadBucket.
 The worker gets time-limited URLs for integration-owned objects.
 
-GATK HaplotypeCaller, DeepVariant and the BCFtools mpileup/call/norm pipeline
-run concurrently through local Docker and Compute Horde using their original
-caller images. The comparison logs each execution status and elapsed time.
-The validator scores the local VCF once. It scores the downloaded VCF in a private working
-directory with the same hap.py inputs and the scoring version selected for
-the round. Only the local score and its artifacts go to the platform and only
-the local score enters ranking. The CHSDK adapter calls Minos’s existing v1
-and v2 scorer functions. A new scoring version needs an entry in the adapter
-before it can produce a comparison. FreeBayes, helper jobs and hap.py run locally.
+## Local sampling and score source
+
+The validator sends every eligible GATK HaplotypeCaller, DeepVariant and
+BCFtools pipeline job to Compute Horde. Set `CHSDK_LOCAL_CROSS_VALIDATION_FRACTION` to a number
+from `0` to `1` and restart the validator. Each job is sampled independently,
+so the fraction in a small round can vary.
+
+| Value | Local caller runs | Output used for submission, audit files and ranking |
+| --- | --- | --- |
+| `1` (default) | Every job | Local |
+| `0.25` | About 25% of jobs | CH for every job, including local samples |
+| `0` | None | CH for every job |
+
+Below `1`, a failed CH job, missing or invalid output or index, or unavailable
+CH score leaves the miner for platform backfill. A failed local check does
+not disqualify a valid CH result. Only sampled jobs can produce mismatch reports.
+
+The validator runs hap.py locally on the selected output and uses a private
+directory for the comparison score. Both use the same inputs and round scoring
+version. The comparison adapter supports v1 and v2. FreeBayes, helper jobs and
+the native runner are unaffected.
 
 Each worker receives the round BAM and BAI and the chromosome FASTA and FAI
 as separate files. GATK also receives its dictionary. The BAM and downloaded
 BAI use their accepted platform URLs. A BAI built during round preparation
 or by BCFtools' local samtools fallback is uploaded once per round.
 Reference files use the chromosome's installer inventory. A
-cache populated before this preparation has unknown download provenance, and
-a legacy or custom reference outside the standard inventory is unavailable
-for comparison.
+cached BAM from an earlier process has no observed download URL. Below `1` the
+validator downloads it again. At `1` it keeps the cache and skips the remote
+comparison. Legacy or custom references outside the inventory cannot run on CH.
 
 The executor cache uses the validator's project-relative file paths as keys.
 The BAM and BAI share the validator's round directory, where `<hash>` is the
@@ -111,7 +124,7 @@ the Minos miner hotkey, file paths and transfer URLs stay out of the report.
 
 Reporting runs in the background with a 10-second timeout. Search the log for
 `CHSDK external report sent` or `CHSDK external report failed` and the job UUID.
-A failed report leaves local scoring, ranking and diagnostics unchanged.
+A failed report leaves scoring, ranking and diagnostics unchanged.
 Pending reports are held in memory and do not survive a validator restart.
 
 ## Inspecting a mismatch

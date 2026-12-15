@@ -10,6 +10,8 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
+from random import random
 
 import bittensor as bt
 from compute_horde_sdk.v1.local import (
@@ -155,13 +157,12 @@ class _Output:
             return value
         return value.decode(self.encoding, self.errors).replace("\r\n", "\n").replace("\r", "\n")
 
-    def completed(self, cmd, result: LocalJobResult, check) -> subprocess.CompletedProcess:
-        if not self.capture_stderr and result.stderr:
-            sys.stderr.buffer.write(result.stderr)
+    def completed(self, cmd, returncode, stdout, stderr, check) -> subprocess.CompletedProcess:
+        if not self.capture_stderr and stderr:
+            sys.stderr.buffer.write(stderr)
             sys.stderr.buffer.flush()
         process = subprocess.CompletedProcess(
-            cmd, result.returncode, self.decode(result.stdout),
-            self.decode(result.stderr) if self.capture_stderr else None,
+            cmd, returncode, self.decode(stdout), self.decode(stderr) if self.capture_stderr else None,
         )
         if check:
             process.check_returncode()
@@ -197,6 +198,8 @@ class _Runner:
             caller = primary_caller(spec, bcftools_pipeline)
         except (ValueError, IndexError, KeyError) as exc:
             bt.logging.warning(f"CHSDK unavailable caller arguments attempt={spec.container_name}: {exc}")
+            if ctx and ctx.remote_primary:
+                raise _chsdk_compare.Unavailable("could not prepare CH caller") from exc
             caller = None
         if caller is None:
             local = await self.run_local(cmd, spec, output, round_id, deadline, timeout, check)
@@ -208,78 +211,125 @@ class _Runner:
         deadlines = [d for d in (deadline, ctx.deadline if ctx else None) if d is not None]
         remote_deadline = min(deadlines, default=None)
         round_label = ctx.round_id if ctx else round_id
+        fraction = ctx.local_fraction if ctx else 1
+        remote_primary = ctx is not None and ctx.remote_primary
+        run_locally = not remote_primary or (fraction > 0 and random() < fraction)
         bt.logging.info(
             f"CHSDK remote {caller.name} starting comparison round={round_label} "
-            f"miner={caller.miner} attempt={spec.container_name}"
+            f"miner={caller.miner} attempt={spec.container_name} local_fraction={fraction} "
+            f"score_source={'remote' if remote_primary else 'local'}"
         )
         scoring = active_score_comparison.get()
         if scoring is not None:
             scoring.caller, scoring.attempt = caller.name, spec.container_name
+            scoring.remote_primary = remote_primary
         remote = asyncio.create_task(_chsdk_compare.run_remote(
             ctx, spec, caller, remote_deadline, _remote_keys, _record_remote_job,
         ))
         if ctx:
             ctx.users.add(remote)
             remote.add_done_callback(ctx.users.discard)
-        local_status = "failed"
+        local_status = "skipped"
         try:
-            local = await self.run_local(cmd, spec, output, round_id, deadline, timeout, check)
-            local_status = "ok" if local.returncode == 0 else f"exit {local.returncode}"
-            return local
+            if run_locally:
+                local = await self.run_local(cmd, spec, output, round_id, deadline, timeout, check)
+                local_status = "ok" if local.returncode == 0 else f"exit {local.returncode}"
+                if not remote_primary:
+                    return local
         except Exception as exc:
             local_status = type(exc).__name__
-            raise
+            if not remote_primary:
+                raise
         finally:
-            local_elapsed = time.monotonic() - started
-            remote_status = "round closed"
-            remote_elapsed = 0.0
-            outcome = "unavailable"
-            reason = ""
-            diagnostics = None
-            try:
-                result, remote_status, remote_elapsed = await remote
-                if remote_status != "ok":
-                    reason = remote_status
-                elif local_status != "ok":
-                    result[0].cleanup()
-                    reason = "local caller failed"
-                else:
-                    download, path, job = result
-                    comparison = asyncio.to_thread(_chsdk_compare.compare, download, path,
-                                                   remote_deadline, caller.index_suffix)
-                    fingerprints = await asyncio.wait_for(comparison, _common._remaining(remote_deadline))
-                    if fingerprints is None:
-                        outcome, reason = "match", "indexed VCF columns and records agree"
-                    else:
-                        outcome, reason = "mismatch", "VCF columns or records differ"
-                        diagnostics = Mismatch(job, caller.name, round_label, caller.miner, spec.container_name)
-            except (asyncio.CancelledError, Exception) as exc:
-                reason = str(exc) if isinstance(exc, _chsdk_compare.Unavailable) else type(exc).__name__
-            if scoring is not None:
-                if local_status != "ok":
-                    scoring.local_reason = f"local caller failed ({local_status})"
-                scoring.vcf = outcome
-                scoring.vcf_summary = record_summary(*fingerprints) if diagnostics else None
-                scoring.report = diagnostics.report if diagnostics else None
-                if remote_status != "ok":
-                    scoring.remote_reason = reason
-            location = (f" job={job} diagnostic_dir={diagnostics.directory} report={diagnostics.report}"
-                        if diagnostics else "")
-            bt.logging.info(
-                f"{caller.name} VCF comparison round={round_label} miner={caller.miner} attempt={spec.container_name} "
-                f"local={local_status} local_seconds={local_elapsed:.3f} "
-                f"remote={remote_status} remote_seconds={remote_elapsed:.3f} vcf_comparison={outcome} reason={reason}{location}"
+            remote_error = await self._finish_caller(
+                remote, ctx, caller, spec.container_name, round_label, remote_deadline,
+                local_status, time.monotonic() - started,
             )
-            if diagnostics:
-                # The worker owns the download until copying and reporting finish.
-                # A blocked filesystem operation must never hold up local scoring.
-                work = asyncio.to_thread(diagnostics.collect, download, path, caller.index_suffix,
-                                         fingerprints, remote_deadline)
+
+        # Only the CH result controls template success when local runs are spot checks.
+        return output.completed(cmd, 0 if remote_error is None else 1, b"" if output.sink is None else None,
+                                (remote_error or "").encode(), check)
+
+    @staticmethod
+    async def _finish_caller(remote, ctx, caller, attempt, round_label, deadline, local_status, local_elapsed):
+        """Install the selected output before running best-effort comparison and diagnostics."""
+        scoring = active_score_comparison.get()
+        try:
+            result, remote_status, remote_elapsed = await remote
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            # A round can close before the remote task starts.
+            result, remote_status, remote_elapsed = None, "round closed", 0.0
+
+        if result is not None:
+            download, path, job, verified = result
+            if ctx.remote_primary:
                 try:
-                    await asyncio.wait_for(asyncio.shield(work), _common._remaining(remote_deadline))
-                except (asyncio.CancelledError, Exception) as exc:
-                    bt.logging.info(f"CHSDK VCF diagnostic_error job={job} error={type(exc).__name__} "
-                                    f"preview_complete=false report_complete=false retained_so_far={diagnostics.retained}")
+                    with _common._live_lock:
+                        if ctx.closed or _common._open_round != ctx.generation:
+                            raise _common.RegistryClosed("round closed")
+                    saved = _chsdk_compare.install_remote(download, path, caller.index_suffix, local_status == "ok")
+                    if saved:
+                        path = Path(saved.name) / path.name
+                        if scoring is not None:
+                            scoring.directory, scoring.query = saved, path
+                    elif local_status == "ok":
+                        local_status = "output unavailable"
+                except (OSError, _common.RegistryClosed) as exc:
+                    remote_status = f"installing CH output failed ({type(exc).__name__})"
+                    download.cleanup()
+                    result = None
+
+        outcome = "unavailable"
+        diagnostics = None
+        if result is None:
+            reason = remote_status
+        elif local_status != "ok":
+            download.cleanup()
+            reason = "local caller skipped" if local_status == "skipped" else "local caller failed"
+        else:
+            try:
+                comparison = asyncio.to_thread(_chsdk_compare.compare, download, path, deadline,
+                                               caller.index_suffix, verified)
+                fingerprints = await asyncio.wait_for(comparison, _common._remaining(deadline))
+                if fingerprints is None:
+                    outcome, reason = "match", "indexed VCF columns and records agree"
+                else:
+                    outcome, reason = "mismatch", "VCF columns or records differ"
+                    diagnostics = Mismatch(job, caller.name, round_label, caller.miner, attempt)
+            except Exception as exc:
+                reason = str(exc) if isinstance(exc, _chsdk_compare.Unavailable) else type(exc).__name__
+
+        if scoring is not None:
+            if local_status == "skipped":
+                scoring.local_reason = "local caller skipped"
+            elif local_status != "ok":
+                scoring.local_reason = f"local caller failed ({local_status})"
+            scoring.vcf = outcome
+            scoring.vcf_summary = record_summary(*fingerprints) if diagnostics else None
+            scoring.report = diagnostics.report if diagnostics else None
+            if result is None:
+                scoring.remote_reason = remote_status
+            elif ctx.remote_primary:
+                scoring.remote_reason = "remote VCF scoring produced no valid score"
+        location = (f" job={job} diagnostic_dir={diagnostics.directory} report={diagnostics.report}"
+                    if diagnostics else "")
+        bt.logging.info(
+            f"{caller.name} VCF comparison round={round_label} miner={caller.miner} attempt={attempt} "
+            f"local={local_status} local_seconds={local_elapsed:.3f} "
+            f"remote={remote_status} remote_seconds={remote_elapsed:.3f} vcf_comparison={outcome} reason={reason}{location}"
+        )
+        if diagnostics:
+            # The worker owns the download until copying and reporting finish.
+            work = asyncio.to_thread(diagnostics.collect, download, path, caller.index_suffix, fingerprints, deadline)
+            try:
+                await asyncio.wait_for(asyncio.shield(work), _common._remaining(deadline))
+            except (asyncio.CancelledError, Exception) as exc:
+                bt.logging.info(f"CHSDK VCF diagnostic_error job={job} error={type(exc).__name__} "
+                                f"preview_complete=false report_complete=false retained_so_far={diagnostics.retained}")
+
+        return remote_status if result is None else None
 
     async def run_local(self, cmd, spec, output, round_id, deadline, timeout, check):
         name = spec.container_name
@@ -307,7 +357,7 @@ class _Runner:
                 raise
             except LocalJobTimeoutError as exc:
                 raise output.timeout(cmd, timeout, exc.result) from exc
-            return output.completed(cmd, result, check)
+            return output.completed(cmd, result.returncode, result.stdout, result.stderr, check)
         finally:
             with _common._live_lock:
                 _common._live_containers.discard(name)
